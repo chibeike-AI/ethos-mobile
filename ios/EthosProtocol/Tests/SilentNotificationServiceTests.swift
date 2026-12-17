@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import EthosProtocol
 
@@ -15,12 +16,27 @@ final class SilentNotificationServiceTests: XCTestCase {
         XCTAssertTrue(result.shouldFetch)
     }
 
-    func testRapidSilentNotificationsAreThrottled() {
-        let result1 = service.handleSilentNotification()
-        XCTAssertTrue(result1.shouldFetch)
+    func testFailedFetchAllowsImmediateRetryAndSuccessThrottlesNextPush() {
+        let originalProvider = service.vaultListProvider
+        defer { service.vaultListProvider = originalProvider }
+        service.resetLastFetchTime()
 
-        let result2 = service.handleSilentNotification()
-        XCTAssertFalse(result2.shouldFetch)
+        var attempts = 0
+        service.vaultListProvider = {
+            attempts += 1
+            if attempts == 1 { throw APIError.networkUnavailable }
+            return []
+        }
+
+        for expected in [UIBackgroundFetchResult.failed, .newData, .noData] {
+            let completed = expectation(description: "Silent push returns \(expected)")
+            service.fetchVaultDataInBackground { result in
+                XCTAssertEqual(result, expected)
+                completed.fulfill()
+            }
+            wait(for: [completed], timeout: 2)
+        }
+        XCTAssertEqual(attempts, 2)
     }
 
     func testSilentNotificationsAfter15MinutesAllowed() {
@@ -80,6 +96,10 @@ final class SilentNotificationServiceTests: XCTestCase {
     }
 
     func testFetchVaultDataThrottledReturnsNoData() {
+        let originalProvider = service.vaultListProvider
+        defer { service.vaultListProvider = originalProvider }
+        service.vaultListProvider = { [] }
+
         let expectation = XCTestExpectation(description: "Background fetch completed")
         var completionResult: UIBackgroundFetchResult?
 
