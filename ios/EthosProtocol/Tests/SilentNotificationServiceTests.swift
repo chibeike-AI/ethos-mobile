@@ -138,6 +138,36 @@ final class SilentNotificationServiceTests: XCTestCase {
         XCTAssertEqual(completionResult, .failed)
     }
 
+    func testStalledFetchIsCancelledAndFailsWithinBackgroundBudget() async {
+        let originalProvider = service.vaultListProvider
+        service.resetLastFetchTime()
+        let started = expectation(description: "Vault fetch started")
+        let cancelled = expectation(description: "Vault fetch cancelled")
+        let completed = expectation(description: "Silent push completed once")
+        completed.assertForOverFulfill = true
+
+        // No values arrive. Finish the stream on timeout so a missing cancellation
+        // cannot leave the service task suspended after the test.
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        defer {
+            continuation.finish()
+            service.vaultListProvider = originalProvider
+        }
+        service.vaultListProvider = {
+            started.fulfill()
+            for await _ in stream {}
+            if Task.isCancelled { cancelled.fulfill() }
+            try Task.checkCancellation()
+            return []
+        }
+
+        service.fetchVaultDataInBackground { result in
+            XCTAssertEqual(result, .failed)
+            completed.fulfill()
+        }
+        await fulfillment(of: [started, completed, cancelled], timeout: 30)
+    }
+
     func testSchedulesTTLWarningForExpiringVaults() {
         let expectation = XCTestExpectation(description: "Background fetch completed")
 
