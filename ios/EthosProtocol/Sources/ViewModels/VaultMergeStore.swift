@@ -50,6 +50,11 @@ struct VaultMergeStore {
         allMerges = allMerges.filter { $0.mergedVaultId != vaultId }
     }
 
+    /// All current merge decisions, for listing merged-away vaults so they can be restored (#999).
+    static func mergedRecords() -> [VaultMergeRecord] {
+        allMerges
+    }
+
     /// Vault IDs currently hidden because they were merged into another vault.
     static func hiddenVaultIds() -> Set<String> {
         Set(allMerges.map(\.mergedVaultId))
