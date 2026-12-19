@@ -1,7 +1,13 @@
 package com.ethosprotocol.models
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 
 @Serializable
 data class Vault(
@@ -27,8 +33,49 @@ data class VaultEvent(
     val vault: Vault? = null
 )
 
-@Serializable
-enum class VaultStatus { active, expired, released, paused }
+/**
+ * Vault lifecycle status. The `unknown` case captures any value the server sends that this
+ * client version doesn't recognise — the vault is treated as read-only in the UI so the
+ * user can still see it without crashing the entire vault list response.
+ */
+@Serializable(with = VaultStatusSerializer::class)
+sealed class VaultStatus {
+    object active   : VaultStatus()
+    object expired  : VaultStatus()
+    object released : VaultStatus()
+    object paused   : VaultStatus()
+    /** Any status value not known to this client version. Vault is read-only. */
+    data class unknown(val raw: String) : VaultStatus()
+
+    /** An unknown status means the client cannot safely mutate this vault. */
+    val isReadOnly: Boolean get() = this is unknown
+}
+
+object VaultStatusSerializer : KSerializer<VaultStatus> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("VaultStatus", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): VaultStatus =
+        when (val raw = decoder.decodeString()) {
+            "active"   -> VaultStatus.active
+            "expired"  -> VaultStatus.expired
+            "released" -> VaultStatus.released
+            "paused"   -> VaultStatus.paused
+            else       -> VaultStatus.unknown(raw)
+        }
+
+    override fun serialize(encoder: Encoder, value: VaultStatus) {
+        encoder.encodeString(
+            when (value) {
+                is VaultStatus.active   -> "active"
+                is VaultStatus.expired  -> "expired"
+                is VaultStatus.released -> "released"
+                is VaultStatus.paused   -> "paused"
+                is VaultStatus.unknown  -> value.raw
+            }
+        )
+    }
+}
 
 @Serializable
 data class AuthChallenge(

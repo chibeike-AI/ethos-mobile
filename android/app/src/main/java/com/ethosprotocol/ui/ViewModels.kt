@@ -514,7 +514,7 @@ class VaultViewModel @Inject constructor(
      * only meaningful while the vault is active; any other status cancels them.
      */
     private fun scheduleCheckInReminder(vault: Vault) {
-        if (vault.status == VaultStatus.active) {
+        if (vault.status is VaultStatus.active) {
             notificationHelper.scheduleCheckInReminder(
                 vaultId = vault.id,
                 ttlRemaining = vault.ttlRemaining,

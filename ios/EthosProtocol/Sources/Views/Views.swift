@@ -489,7 +489,7 @@ struct VaultRowView: View {
 struct StatusBadge: View {
     let status: Vault.VaultStatus
     var body: some View {
-        Text(status.rawValue.capitalized)
+        Text(statusLabel(status).capitalized)
             .font(.caption.bold())
             .lineLimit(1)
             .minimumScaleFactor(0.75)
@@ -504,6 +504,16 @@ struct StatusBadge: View {
         case .expired:  return .orange
         case .released: return .blue
         case .paused:   return .gray
+        case .unknown:  return .gray
+        }
+    }
+    private func statusLabel(_ status: Vault.VaultStatus) -> String {
+        switch status {
+        case .active:          return "active"
+        case .expired:         return "expired"
+        case .released:        return "released"
+        case .paused:          return "paused"
+        case .unknown(let s):  return s
         }
     }
 }
@@ -532,7 +542,7 @@ struct VaultDetailView: View {
         List {
             Section("Overview") {
                 LabeledContent("Balance", value: vault.formattedBalance)
-                LabeledContent("Status", value: vault.status.rawValue.capitalized)
+                LabeledContent("Status", value: vaultStatusLabel(vault.status).capitalized)
                 HStack {
                     Text("Beneficiary")
                     Spacer()
@@ -707,6 +717,16 @@ struct VaultDetailView: View {
         let hours = (seconds % 86_400) / 3_600
         if days > 0 { return "\(days)d \(hours)h" }
         return "\(hours)h"
+    }
+
+    private func vaultStatusLabel(_ status: Vault.VaultStatus) -> String {
+        switch status {
+        case .active:          return "active"
+        case .expired:         return "expired"
+        case .released:        return "released"
+        case .paused:          return "paused"
+        case .unknown(let s):  return s
+        }
     }
 }
 

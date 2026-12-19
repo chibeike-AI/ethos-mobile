@@ -15,8 +15,38 @@ public struct Vault: Codable, Identifiable, Equatable {
     public let ttlRemaining: UInt64?
     public let status: VaultStatus
 
-    public enum VaultStatus: String, Codable {
+    public enum VaultStatus: Codable, Equatable {
         case active, expired, released, paused
+        case unknown(String)
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            let raw = try container.decode(String.self)
+            switch raw {
+            case "active":   self = .active
+            case "expired":  self = .expired
+            case "released": self = .released
+            case "paused":   self = .paused
+            default:         self = .unknown(raw)
+            }
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            switch self {
+            case .active:          try container.encode("active")
+            case .expired:         try container.encode("expired")
+            case .released:        try container.encode("released")
+            case .paused:          try container.encode("paused")
+            case .unknown(let s):  try container.encode(s)
+            }
+        }
+
+        /// An unknown status is treated as read-only: the user cannot act on the vault.
+        public var isReadOnly: Bool {
+            if case .unknown = self { return true }
+            return false
+        }
     }
 
     public var isExpiringSoon: Bool {

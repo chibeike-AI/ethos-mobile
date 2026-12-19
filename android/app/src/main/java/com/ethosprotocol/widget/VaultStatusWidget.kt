@@ -109,7 +109,7 @@ class VaultWidgetUpdateWorker @AssistedInject constructor(
         // (min(by:) on ttlRemaining). Using firstOrNull() would show a
         // different vault than iOS for accounts with multiple vaults.
         val vault = (apiClient.listVaults() as? ApiResult.Success)?.data
-            ?.filter { it.status == VaultStatus.active }
+            ?.filter { it.status is VaultStatus.active }
             ?.minByOrNull { it.ttlRemaining ?: Long.MAX_VALUE }
 
         if (vault != null) {

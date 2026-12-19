@@ -419,7 +419,7 @@ private fun VaultCard(
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            if (vault.status == com.ethosprotocol.models.VaultStatus.active) {
+            if (vault.status is com.ethosprotocol.models.VaultStatus.active && !vault.status.isReadOnly) {
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(onClick = onCheckIn, modifier = Modifier.fillMaxWidth()) {
                     Text("Check In")
@@ -441,10 +441,11 @@ private fun VaultCard(
 @Composable
 private fun StatusChip(status: com.ethosprotocol.models.VaultStatus) {
     val (label, color) = when (status) {
-        com.ethosprotocol.models.VaultStatus.active -> "Active" to MaterialTheme.colorScheme.primary
-        com.ethosprotocol.models.VaultStatus.expired -> "Expired" to MaterialTheme.colorScheme.error
-        com.ethosprotocol.models.VaultStatus.released -> "Released" to MaterialTheme.colorScheme.secondary
-        com.ethosprotocol.models.VaultStatus.paused -> "Paused" to MaterialTheme.colorScheme.outline
+        is com.ethosprotocol.models.VaultStatus.active   -> "Active"   to MaterialTheme.colorScheme.primary
+        is com.ethosprotocol.models.VaultStatus.expired  -> "Expired"  to MaterialTheme.colorScheme.error
+        is com.ethosprotocol.models.VaultStatus.released -> "Released" to MaterialTheme.colorScheme.secondary
+        is com.ethosprotocol.models.VaultStatus.paused   -> "Paused"   to MaterialTheme.colorScheme.outline
+        is com.ethosprotocol.models.VaultStatus.unknown  -> status.raw to MaterialTheme.colorScheme.outline
     }
     SuggestionChip(
         onClick = {},
