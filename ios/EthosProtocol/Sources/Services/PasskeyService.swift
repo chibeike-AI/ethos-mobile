@@ -1,5 +1,6 @@
 import AuthenticationServices
 import Foundation
+import LocalAuthentication
 
 final class PasskeyService: NSObject {
     static let shared = PasskeyService()
@@ -10,10 +11,19 @@ final class PasskeyService: NSObject {
     // Injectable seams for testing (mirrors BackgroundRefreshService.vaultListProvider):
     // ASAuthorizationController itself can't be driven from a unit test, but everything
     // downstream of a successful ceremony can be exercised via these.
-    var registerWithBackend: (String, String, String) async throws -> AuthToken = { credentialID, publicKey, clientDataJSON in
+    // #624: The backend now issues an opaque, random 64-byte WebAuthn user handle at
+    // registration. It is returned alongside the AuthToken so it can be persisted and
+    // reused as `user.id` for every subsequent ceremony — never derived from the username.
+    var registerWithBackend: (String, String, String) async throws -> PasskeyRegistrationResult = { credentialID, publicKey, clientDataJSON in
         try await APIClient.shared.registerPasskey(credentialID: credentialID, publicKey: publicKey, clientDataJSON: clientDataJSON)
     }
     var persistCredentialID: (String) -> Void = { KeychainService.shared.saveCredentialID($0) }
+    // #624: Persists the server-issued opaque user handle (base64url of 64 random bytes).
+    // Injectable so tests can verify it is stored verbatim and never re-derived.
+    var persistUserHandle: (String) -> Void = { KeychainService.shared.saveUserHandle($0) }
+    // #624: Reads back a previously persisted handle for an already-registered passkey.
+    // During migration an existing credential keeps its original handle unchanged.
+    var loadUserHandle: () -> String? = { KeychainService.shared.loadUserHandle() }
 
     // Keyed by ObjectIdentifier(controller) so two concurrent performRequest() calls each
     // retain their own delegate without clobbering each other — a single stored property
@@ -35,11 +45,20 @@ final class PasskeyService: NSObject {
     /// ASAuthorizationController round trip / biometric prompt is needed to sign in.
     func register(username: String) async throws -> AuthToken {
         let credential = try await createRegistrationCredential(username: username)
-        return try await completeRegistration(
-            credentialID: credential.credentialID,
-            publicKey: credential.publicKey,
-            clientDataJSON: credential.clientDataJSON
-        )
+        do {
+            return try await completeRegistration(
+                credentialID: credential.credentialID,
+                publicKey: credential.publicKey,
+                clientDataJSON: credential.clientDataJSON
+            )
+        } catch {
+            PasskeyDiagnosticsLogger.shared.logRegistrationFailure(
+                authenticatorAttachment: "platform",
+                attestationFormat: credential.attestationFormat,
+                reason: String(describing: error)
+            )
+            throw error
+        }
     }
 
     // Split out from `register(username:)` so the credential-ID persistence invariant (#4)
@@ -47,9 +66,15 @@ final class PasskeyService: NSObject {
     // synchronous continuation, never after control returns to the caller — is
     // unit-testable without driving a real ASAuthorizationController ceremony.
     func completeRegistration(credentialID: String, publicKey: String, clientDataJSON: String) async throws -> AuthToken {
-        let token = try await registerWithBackend(credentialID, publicKey, clientDataJSON)
+        let result = try await registerWithBackend(credentialID, publicKey, clientDataJSON)
         persistCredentialID(credentialID)
-        return token
+        // #624: Persist the server-issued opaque handle so future ceremonies reuse it.
+        // If the backend didn't return one (older server), leave any existing handle
+        // untouched rather than falling back to a username-derived value.
+        if let handle = result.userHandle, !handle.isEmpty {
+            persistUserHandle(handle)
+        }
+        return result.token
     }
 
     func authenticate() async throws -> AuthToken {
@@ -80,19 +105,47 @@ final class PasskeyService: NSObject {
     /// (e.g. via a "lost your device?" recovery flow) before this is invoked.
     func linkAdditionalPasskey(username: String, existingAccountProof proof: AccountRecoveryProof) async throws -> String {
         let credential = try await createRegistrationCredential(username: username)
-        try await APIClient.shared.linkAdditionalPasskey(
-            existingAccountProof: proof,
+        do {
+            try await APIClient.shared.linkAdditionalPasskey(
+                existingAccountProof: proof,
+                credentialID: credential.credentialID,
+                publicKey: credential.publicKey,
+                clientDataJSON: credential.clientDataJSON
+            )
+        } catch {
+            PasskeyDiagnosticsLogger.shared.logRegistrationFailure(
+                authenticatorAttachment: "platform",
+                attestationFormat: credential.attestationFormat,
+                reason: String(describing: error)
+            )
+            throw error
+        }
+        return credential.credentialID
+    }
+
+    /// Registers an additional passkey on this device for the *currently signed-in* account
+    /// (#207) — e.g. a user adding a tablet as a second device — without going through the
+    /// account-recovery flow `linkAdditionalPasskey` requires for a signed-out user. Relies
+    /// on the existing session's Bearer token for authorization instead of a recovery proof.
+    func addPasskey(username: String) async throws -> PasskeyCredential {
+        let credential = try await createRegistrationCredential(username: username)
+        let result = try await APIClient.shared.addPasskey(
             credentialID: credential.credentialID,
             publicKey: credential.publicKey,
             clientDataJSON: credential.clientDataJSON
         )
-        return credential.credentialID
+        persistCredentialID(credential.credentialID)
+        return result
     }
 
     private struct RegistrationCredential {
         let credentialID: String
         let publicKey: String
         let clientDataJSON: String
+        // #213: WebAuthn attestation statement format (e.g. "packed", "none"), kept
+        // around so a later failure to link/register with the backend can still log it
+        // for support diagnostics without re-parsing the attestation object.
+        let attestationFormat: String?
     }
 
     private func createRegistrationCredential(username: String) async throws -> RegistrationCredential {
@@ -104,7 +157,7 @@ final class PasskeyService: NSObject {
         let request = provider.createCredentialRegistrationRequest(
             challenge: challengeData,
             name: username,
-            userID: Data(username.utf8)
+            userID: try Self.webauthnUserID(username: username, loadUserHandle: loadUserHandle)
         )
         // Without this, a user (or anyone with physical access) can register a second,
         // independent passkey for an account that already has one on this device — the
@@ -118,19 +171,72 @@ final class PasskeyService: NSObject {
         do {
             credential = try await performRequest(request)
         } catch {
-            throw PasskeyError.map(error, fallback: .registrationFailed)
+            let mapped = PasskeyError.map(error, fallback: .registrationFailed)
+            // #213: A user-initiated cancellation isn't a device/authenticator quirk
+            // worth triaging — only log ceremony failures that need support diagnosis.
+            if mapped != .userCancelled {
+                PasskeyDiagnosticsLogger.shared.logRegistrationFailure(
+                    authenticatorAttachment: "platform",
+                    attestationFormat: nil,
+                    reason: String(describing: mapped)
+                )
+            }
+            throw mapped
         }
         guard let reg = credential as? ASAuthorizationPlatformPublicKeyCredentialRegistration else {
             throw PasskeyError.registrationFailed
         }
+        let attestationFormat = Self.attestationFormat(fromAttestationObject: reg.rawAttestationObject)
         // The backend parses the WebAuthn COSE_Key (RFC 9052), not the raw CBOR
         // attestation object it's embedded in (#1) — see docs/mobile-passkey-flow.md.
-        let publicKey = try Self.extractCOSEPublicKey(fromAttestationObject: reg.rawAttestationObject)
+        let publicKey: String
+        do {
+            publicKey = try Self.extractCOSEPublicKey(fromAttestationObject: reg.rawAttestationObject)
+        } catch {
+            PasskeyDiagnosticsLogger.shared.logRegistrationFailure(
+                authenticatorAttachment: "platform",
+                attestationFormat: attestationFormat,
+                reason: String(describing: error)
+            )
+            throw error
+        }
         return RegistrationCredential(
             credentialID: reg.credentialID.base64URLEncodedString(),
             publicKey: publicKey,
-            clientDataJSON: reg.rawClientDataJSON.base64URLEncodedString()
+            clientDataJSON: reg.rawClientDataJSON.base64URLEncodedString(),
+            attestationFormat: attestationFormat
         )
+    }
+
+    /// #624: Resolves the opaque WebAuthn `user.id` for a registration ceremony.
+    ///
+    /// - If a handle was already persisted (an existing passkey on this device), it is
+    ///   returned unchanged so the credential's user handle stays stable across
+    ///   re-registration/migration — the WebAuthn spec requires an opaque, stable value.
+    /// - Otherwise a fresh random 64-byte handle is generated locally and used for this
+    ///   ceremony; the backend issues the canonical handle at registration and
+    ///   `completeRegistration` persists it, replacing this provisional value.
+    ///
+    /// The handle is always opaque bytes (base64url-encoded) and is never derived from
+    /// the username. `username` is accepted only to document that it is deliberately
+    /// unused for the user handle.
+    static func webauthnUserID(username: String, loadUserHandle: () -> String?) throws -> Data {
+        if let existing = loadUserHandle(), let data = Data(base64URLEncoded: existing), !data.isEmpty {
+            return data
+        }
+        return generateOpaqueUserHandle()
+    }
+
+    /// Generates a random 64-byte opaque WebAuthn user handle.
+    static func generateOpaqueUserHandle() -> Data {
+        var bytes = [UInt8](repeating: 0, count: 64)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status != errSecSuccess {
+            // SecRandomCopyBytes only fails if the RNG is unavailable; fall back to
+            // SystemRandomNumberGenerator so registration can still proceed.
+            return Data((0..<64).map { _ in UInt8.random(in: .min ... .max) })
+        }
+        return Data(bytes)
     }
 
     @available(iOS 17.4, *)
@@ -189,12 +295,20 @@ class PasskeyDelegate: NSObject, ASAuthorizationControllerDelegate {
     }
 }
 
+/// #624: Result of a backend registration call — the session token plus the
+/// server-issued opaque WebAuthn user handle (base64url of 64 random bytes).
+struct PasskeyRegistrationResult {
+    let token: AuthToken
+    let userHandle: String?
+}
+
 enum PasskeyError: LocalizedError, Equatable {
     case registrationFailed
     case authenticationFailed
     case userCancelled
     case notInteractive
     case credentialAlreadyExists
+    case biometricUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -203,6 +317,9 @@ enum PasskeyError: LocalizedError, Equatable {
         case .userCancelled:           return "Passkey request was cancelled."
         case .notInteractive:          return "Bring the app to the foreground to use your passkey."
         case .credentialAlreadyExists: return "A passkey for this account already exists on this device."
+        case .biometricUnavailable:
+            return "This device has no biometric or passcode set up, so it can't create a passkey. " +
+                   "Enroll Face ID/Touch ID, or set a device passcode, in Settings and try again."
         }
     }
 
@@ -210,6 +327,16 @@ enum PasskeyError: LocalizedError, Equatable {
     /// best describes it, so the UI can show distinct guidance instead of one generic
     /// failure message for cancellation, backgrounding, and duplicate-credential cases.
     static func map(_ error: Error, fallback: PasskeyError) -> PasskeyError {
+        // #210: a device with no biometric enrolled (or an MDM policy disabling it, or no
+        // passcode set) surfaces as an ASAuthorizationError wrapping the real LAError in
+        // NSUnderlyingErrorKey — check that before falling through to the ASAuthorizationError
+        // code switch below, which has no case that distinguishes this from any other failure.
+        if let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == LAErrorDomain,
+           let laCode = LAError.Code(rawValue: underlying.code),
+           [.biometryNotEnrolled, .biometryNotAvailable, .passcodeNotSet].contains(laCode) {
+            return .biometricUnavailable
+        }
         guard let authError = error as? ASAuthorizationError else { return fallback }
         switch authError.code {
         case .canceled:
@@ -255,6 +382,18 @@ extension PasskeyService {
             throw PasskeyError.registrationFailed
         }
         return try coseKeyBytes(fromAuthData: authData).base64URLEncodedString()
+    }
+
+    /// Extracts the WebAuthn attestation statement format (`fmt`, e.g. "packed", "none",
+    /// "android-safetynet") from an attestationObject, for support diagnostics (#213).
+    /// Never touches the public key, signature, or challenge bytes embedded alongside it.
+    static func attestationFormat(fromAttestationObject attestationObject: Data?) -> String? {
+        guard let attestationObject,
+              case let .map(attestationMap)? = try? CBORReader(attestationObject).readItem(),
+              case let .text(fmt)? = attestationMap["fmt"] else {
+            return nil
+        }
+        return fmt
     }
 
     // authData layout (WebAuthn §6.1): rpIdHash(32) | flags(1) | signCount(4) |

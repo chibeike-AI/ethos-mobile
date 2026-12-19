@@ -12,6 +12,7 @@ import contextlib
 import plistlib
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "check_tls_pinning.py"
@@ -44,9 +45,11 @@ BASE_PLIST = {
 
 class CheckTargetTests(unittest.TestCase):
     def test_fails_against_current_repo_info_plists(self):
-        """The checked-in Info.plists (pre-Issue-2-fix) don't carry
-        TLS_PUBLIC_KEY_PINS yet — the Release check must fail against them
-        exactly as it would in CI today."""
+        """The checked-in Info.plists declare TLS_PUBLIC_KEY_PINS as
+        $(TLS_PUBLIC_KEY_PIN_CURRENT)/$(..._BACKUP) build settings that are blank
+        until configured — so pinning is still off and the Release check must
+        fail against them exactly as it would in CI today. Update this test (do
+        not delete it) once real pins are configured for Release."""
         ios_root = REPO_ROOT / "ios" / "EthosProtocol"
         app_plist = ios_root / "EthosProtocol" / "Info.plist"
         widget_plist = ios_root / "TTLWidget" / "Info.plist"
@@ -79,6 +82,25 @@ class CheckTargetTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("passed", output)
 
+    def test_warns_before_certificate_expiry_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plist_path = write_plist(Path(tmp), "Info.plist", {
+                **BASE_PLIST,
+                "TLS_PUBLIC_KEY_PINS": ["k1Vw6WsE9scmn9tRAWjOTNTWyfPpWWx3fV1c/dCLwyQ="],
+            })
+            expiry = (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%d")
+
+            code, output = run_main([
+                "--configuration", "Release",
+                "--target", f"EthosProtocol:{plist_path}",
+                "--certificate-expiry", expiry,
+                "--expiry-warning-days", "60",
+            ])
+
+            self.assertEqual(code, 0)
+            self.assertIn("warning", output.lower())
+            self.assertIn("expires", output.lower())
+
     def test_fails_when_pins_array_is_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             plist_path = write_plist(Path(tmp), "Info.plist", {
@@ -108,6 +130,41 @@ class CheckTargetTests(unittest.TestCase):
 
             self.assertEqual(code, 1)
 
+    def test_fails_when_pins_are_only_unexpanded_build_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plist_path = write_plist(Path(tmp), "Info.plist", {
+                **BASE_PLIST,
+                "TLS_PUBLIC_KEY_PINS": [
+                    "$(TLS_PUBLIC_KEY_PIN_CURRENT)",
+                    "$(TLS_PUBLIC_KEY_PIN_BACKUP)",
+                ],
+            })
+
+            code, output = run_main([
+                "--configuration", "Release",
+                "--target", f"EthosProtocol:{plist_path}",
+            ])
+
+            self.assertEqual(code, 1)
+            self.assertIn("TLS_PUBLIC_KEY_PINS", output)
+
+    def test_passes_when_one_pin_configured_and_backup_slot_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plist_path = write_plist(Path(tmp), "Info.plist", {
+                **BASE_PLIST,
+                "TLS_PUBLIC_KEY_PINS": [
+                    "k1Vw6WsE9scmn9tRAWjOTNTWyfPpWWx3fV1c/dCLwyQ=",
+                    "$(TLS_PUBLIC_KEY_PIN_BACKUP)",
+                ],
+            })
+
+            code, _output = run_main([
+                "--configuration", "Release",
+                "--target", f"EthosProtocol:{plist_path}",
+            ])
+
+            self.assertEqual(code, 0)
+
     def test_fails_when_plist_file_is_missing(self):
         code, output = run_main([
             "--configuration", "Release",
@@ -134,6 +191,73 @@ class CheckTargetTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("TTLWidget", output)
             self.assertNotIn("EthosProtocol: TLS_PUBLIC_KEY_PINS", output)
+
+
+class SharedPinSourceTests(unittest.TestCase):
+    """The pin set is single-sourced in shared/cert-pins.json; the gate must
+    fail when an Info.plist disagrees with it or when the shared file is gone."""
+
+    def _write_shared(self, directory: Path, pins: list[str]) -> str:
+        path = directory / "cert-pins.json"
+        path.write_text(
+            '{"pins": [' + ", ".join(f'"{p}"' for p in pins) + "]}",
+            encoding="utf-8",
+        )
+        return str(path)
+
+    def test_passes_when_plist_matches_shared_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pins = ["k1Vw6WsE9scmn9tRAWjOTNTWyfPpWWx3fV1c/dCLwyQ="]
+            shared = self._write_shared(Path(tmp), pins)
+            plist_path = write_plist(Path(tmp), "Info.plist", {
+                **BASE_PLIST,
+                "TLS_PUBLIC_KEY_PINS": pins,
+            })
+
+            code, output = run_main([
+                "--configuration", "Release",
+                "--target", f"EthosProtocol:{plist_path}",
+                "--shared-pins", shared,
+            ])
+
+            self.assertEqual(code, 0)
+            self.assertIn("passed", output)
+
+    def test_fails_when_plist_pins_differ_from_shared_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = self._write_shared(
+                Path(tmp), ["k1Vw6WsE9scmn9tRAWjOTNTWyfPpWWx3fV1c/dCLwyQ="]
+            )
+            plist_path = write_plist(Path(tmp), "Info.plist", {
+                **BASE_PLIST,
+                "TLS_PUBLIC_KEY_PINS": ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="],
+            })
+
+            code, output = run_main([
+                "--configuration", "Release",
+                "--target", f"EthosProtocol:{plist_path}",
+                "--shared-pins", shared,
+            ])
+
+            self.assertEqual(code, 1)
+            self.assertIn("EthosProtocol", output)
+            self.assertIn("shared", output.lower())
+
+    def test_fails_when_shared_pins_file_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plist_path = write_plist(Path(tmp), "Info.plist", {
+                **BASE_PLIST,
+                "TLS_PUBLIC_KEY_PINS": ["k1Vw6WsE9scmn9tRAWjOTNTWyfPpWWx3fV1c/dCLwyQ="],
+            })
+
+            code, output = run_main([
+                "--configuration", "Release",
+                "--target", f"EthosProtocol:{plist_path}",
+                "--shared-pins", str(Path(tmp) / "missing-cert-pins.json"),
+            ])
+
+            self.assertEqual(code, 1)
+            self.assertIn("cert-pins.json", output)
 
 
 class DebugConfigurationTests(unittest.TestCase):

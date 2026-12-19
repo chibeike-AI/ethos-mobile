@@ -1,30 +1,36 @@
 package com.ethosprotocol.services
 
+import android.app.Notification
 import android.app.NotificationChannel
+import android.app.NotificationChannelGroup
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
-import androidx.work.ExistingWorkPolicy
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
-import androidx.work.workDataOf
+import com.ethosprotocol.R
+import com.ethosprotocol.services.PendingActionType
 import com.ethosprotocol.ui.MainActivity
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Singleton
-class NotificationHelper @Inject constructor(@ApplicationContext private val context: Context) {
+class NotificationHelper @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val dndHelper: DoNotDisturbHelper
+) {
+    private val notificationScope = CoroutineScope(Dispatchers.Default)
 
     companion object {
         const val CHANNEL_ID = "ttl_reminders"
-        const val CHANNEL_NAME = "Check-in Reminders"
         const val QUEUED_CHANNEL_ID = "ttl_queued"
-        const val QUEUED_CHANNEL_NAME = "Queued Requests"
         const val QUEUED_NOTIFICATION_ID = 9_001
+        const val EXPIRED_CHANNEL_ID = "vault_expired"
 
         // Reserved range for per-vault notification IDs, kept clear of QUEUED_NOTIFICATION_ID
         // and NO_VAULT_NOTIFICATION_ID below.
@@ -35,56 +41,30 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
 
         private const val VAULT_NOTIFICATION_IDS_PREFS = "vault_notification_ids"
 
-        // --- Inline "Check In" action (#198) ---
+        // In-app notification banner preferences.
+        private const val IN_APP_PREFS = "in_app_notifications"
+        private const val KEY_BANNER_POSITION = "banner_position"
 
-        internal const val CHECK_IN_ACTION_TITLE = "Check In"
-        // Keeps action request codes clear of the content intent's (0) and of every vault
-        // notification ID, which start at VAULT_NOTIFICATION_ID_RANGE_START.
-        internal const val CHECK_IN_ACTION_REQUEST_CODE_OFFSET = 1_000_000
+        // Customizable banner positions for the in-app notification banner.
+        const val POSITION_TOP = "top"
+        const val POSITION_BOTTOM = "bottom"
 
-        /** Deep link that opens the biometric-gated in-app check-in screen for [vaultId]. */
-        internal fun checkInDeepLink(vaultId: String): String =
-            "ethosprotocol://vault/$vaultId/check-in"
+        const val NOTIFICATION_CHANNEL_GROUP_ID = "vault_notifications"
+        const val CHECK_IN_GROUP_KEY = "check_in"
+        const val EXPIRED_GROUP_KEY = "vault_expired"
+        const val QUEUED_GROUP_KEY = "queued"
 
-        // --- Check-in reminder lead-time scaling (ported from iOS
-        // NotificationService.scheduleCheckInReminder, #197) ---
+        private const val MAX_SUMMARY_LINES = 5
+        private const val SORT_KEY_WIDTH = 12
 
-        /** The primary reminder fires one tenth of the check-in interval before expiry… */
-        private const val PRIMARY_LEAD_TIME_DIVISOR = 10L
-        /** …capped at 24 hours, so long-TTL vaults are not warned days in advance. */
-        private const val MAX_PRIMARY_LEAD_TIME_SECONDS = 86_400L
-        /** Vaults with a check-in interval under 24h also get an urgent reminder 2h before expiry. */
-        private const val SHORT_INTERVAL_THRESHOLD_SECONDS = 86_400L
-        private const val SECONDARY_LEAD_TIME_SECONDS = 7_200L
-        /** Never schedule in the past — mirror iOS's 60-second floor. */
-        private const val MIN_REMINDER_DELAY_SECONDS = 60L
+        internal fun summaryIdFor(groupKey: String): Int =
+            50_000 + (groupKey.hashCode() and 0x7FFFFFFF) % 50_000
 
-        internal const val REMINDER_WORK_PREFIX_PRIMARY = "checkin-primary-"
-        internal const val REMINDER_WORK_PREFIX_SECONDARY = "checkin-secondary-"
-
-        /** Lead time, in seconds, between the primary reminder and expiry. */
-        internal fun primaryLeadTimeSeconds(checkInInterval: Long): Long =
-            (checkInInterval / PRIMARY_LEAD_TIME_DIVISOR)
-                .coerceIn(0L, MAX_PRIMARY_LEAD_TIME_SECONDS)
-
-        /** Delay, in seconds, before the primary reminder fires. */
-        internal fun primaryReminderDelaySeconds(ttlRemaining: Long, checkInInterval: Long): Long =
-            (ttlRemaining - primaryLeadTimeSeconds(checkInInterval))
-                .coerceAtLeast(MIN_REMINDER_DELAY_SECONDS)
-
-        /** Delay, in seconds, before the urgent short-interval reminder fires. */
-        internal fun secondaryReminderDelaySeconds(ttlRemaining: Long): Long =
-            (ttlRemaining - SECONDARY_LEAD_TIME_SECONDS)
-                .coerceAtLeast(MIN_REMINDER_DELAY_SECONDS)
-
-        /**
-         * True when a second, more urgent reminder is worth scheduling: only for short check-in
-         * intervals, and only when it would actually land after the primary reminder.
-         */
-        internal fun hasSecondaryReminder(ttlRemaining: Long, checkInInterval: Long): Boolean =
-            checkInInterval < SHORT_INTERVAL_THRESHOLD_SECONDS &&
-                secondaryReminderDelaySeconds(ttlRemaining) >
-                primaryReminderDelaySeconds(ttlRemaining, checkInInterval)
+        internal fun sortKeyFor(ttlRemainingSeconds: Long?, vaultId: String? = null): String {
+            val time = (ttlRemainingSeconds?.coerceAtLeast(0L) ?: Long.MAX_VALUE)
+                .toString().padStart(SORT_KEY_WIDTH, '0')
+            return "$time|${vaultId.orEmpty()}"
+        }
     }
 
     // String.hashCode() collides between distinct vault IDs within the 32-bit hash space, which
@@ -95,9 +75,22 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
     private val vaultNotificationIdPrefs =
         context.getSharedPreferences(VAULT_NOTIFICATION_IDS_PREFS, Context.MODE_PRIVATE)
 
+    private val inAppPrefs =
+        context.getSharedPreferences(IN_APP_PREFS, Context.MODE_PRIVATE)
+
     init {
-        createChannel(CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH)
-        createChannel(QUEUED_CHANNEL_ID, QUEUED_CHANNEL_NAME, NotificationManager.IMPORTANCE_DEFAULT)
+        val nm = context.getSystemService(NotificationManager::class.java)
+        if (nm.getNotificationChannelGroup(NOTIFICATION_CHANNEL_GROUP_ID) == null) {
+            nm.createNotificationChannelGroup(
+                NotificationChannelGroup(
+                    NOTIFICATION_CHANNEL_GROUP_ID,
+                    context.getString(R.string.notification_channel_group_title)
+                )
+            )
+        }
+        createChannel(CHANNEL_ID, context.getString(R.string.notification_channel_checkin_reminders), NotificationManager.IMPORTANCE_HIGH)
+        createChannel(QUEUED_CHANNEL_ID, context.getString(R.string.notification_channel_queued_requests), NotificationManager.IMPORTANCE_DEFAULT)
+        createChannel(EXPIRED_CHANNEL_ID, context.getString(R.string.notification_channel_vault_expiry), NotificationManager.IMPORTANCE_HIGH)
     }
 
     @Synchronized
@@ -109,126 +102,109 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
         return id
     }
 
-    fun show(title: String, body: String, vaultId: String?) {
-        val intent = checkInIntent(vaultId)
-        val pi = PendingIntent.getActivity(context, 0, intent,
+    // FLAG_UPDATE_CURRENT reuses a PendingIntent whenever the request code matches, so a shared
+    // code would make grouped notifications open whichever vault's extras were written last.
+    // Keying the request code on the vault keeps each vault's tap target distinct.
+    internal fun pendingIntentRequestCodeFor(vaultId: String?): Int = notificationIdFor(vaultId)
+
+    /**
+     * Badge count for pending check-ins. Used by the in-app notification badge so users
+     * can see at a glance how many check-ins are still awaiting action.
+     */
+    fun pendingCheckInBadgeCount(pendingCheckIns: Int): Int = pendingCheckIns.coerceAtLeast(0)
+
+    /**
+     * Customizable position for the in-app notification banner. Defaults to the top of the
+     * screen; callers may persist a different position via [setBannerPosition].
+     */
+    fun getBannerPosition(): String =
+        inAppPrefs.getString(KEY_BANNER_POSITION, POSITION_TOP) ?: POSITION_TOP
+
+    fun setBannerPosition(position: String) {
+        val normalized = if (position == POSITION_BOTTOM) POSITION_BOTTOM else POSITION_TOP
+        inAppPrefs.edit().putString(KEY_BANNER_POSITION, normalized).apply()
+    }
+
+    fun show(title: String, body: String, vaultId: String?, ttlRemaining: Long? = null, isCritical: Boolean = false) {
+        val effectiveIsCritical = isCritical || (ttlRemaining?.let { dndHelper.isExpirationCritical(it) } ?: false)
+        val delay = dndHelper.getDelayForNotification(effectiveIsCritical)
+
+        notificationScope.launch {
+            if (delay > 0) {
+                delay(delay)
+            }
+
+            val intent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                vaultId?.let { data = android.net.Uri.parse("ethosprotocol://vault/$it/check-in") }
+            }
+            val pi = PendingIntent.getActivity(context, pendingIntentRequestCodeFor(vaultId), intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
+            val groupKey = CHECK_IN_GROUP_KEY
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                // Reminders cluster into one summary; the sort key keeps the soonest
+                // expiry (and, for ties, the same vault) first in the group.
+                .setGroup(groupKey)
+                .setSortKey(sortKeyFor(ttlRemaining, vaultId))
+                .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+                .build()
+
+            val nm = context.getSystemService(NotificationManager::class.java)
+            nm.notify(notificationIdFor(vaultId), notification)
+            showGroupSummary(nm, groupKey)
+        }
+    }
+
+    internal fun channelIdForGroup(groupKey: String): String = when (groupKey) {
+        QUEUED_GROUP_KEY -> QUEUED_CHANNEL_ID
+        EXPIRED_GROUP_KEY -> EXPIRED_CHANNEL_ID
+        else -> CHANNEL_ID
+    }
+
+    internal fun showGroupSummary(nm: NotificationManager, groupKey: String) {
+        val summaryId = summaryIdFor(groupKey)
+        val children = nm.activeNotifications
+            .filter { it.notification.group == groupKey && !it.notification.isGroupSummary }
+            .sortedBy { it.notification.sortKey ?: "" }
+        val lines = children.mapNotNull {
+            it.notification.extras.getCharSequence(Notification.EXTRA_TEXT)
+                ?.toString()
+                ?.takeIf { text -> text.isNotBlank() }
+        }.takeLast(MAX_SUMMARY_LINES)
+
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(context, summaryId, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(context, channelIdForGroup(groupKey))
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-            .setContentTitle(title)
-            .setContentText(body)
+            .setContentTitle(context.getString(R.string.notification_group_summary_title, children.size))
+            .setContentText(context.getString(R.string.notification_group_summary_text))
             .setAutoCancel(true)
             .setContentIntent(pi)
+            .setGroup(groupKey)
+            .setSortKey("")
+            .setGroupSummary(true)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            // Groups all of a vault's notifications together so they visually cluster even if
-            // notificationIdFor() were ever wrong, rather than relying solely on ID uniqueness
-            // for replace-vs-append behavior.
-            .setGroup(vaultId ?: "general")
-            .apply { checkInAction(vaultId)?.let { addAction(it) } }
-            .build()
 
-        val nm = context.getSystemService(NotificationManager::class.java)
-        nm.notify(notificationIdFor(vaultId), notification)
-    }
-
-    /** Intent that opens the biometric-gated check-in screen for [vaultId]. */
-    private fun checkInIntent(vaultId: String?) = Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        vaultId?.let { data = android.net.Uri.parse(checkInDeepLink(it)) }
-    }
-
-    /**
-     * Inline "Check In" action for a reminder notification (#198), mirroring iOS's CHECK_IN
-     * notification category.
-     *
-     * The action deliberately reuses the same check-in deep link as the notification body: it
-     * opens [MainActivity] on the check-in screen, which prompts for biometric confirmation
-     * before calling the API. A BroadcastReceiver firing the API call directly would be a
-     * faster tap but would bypass that gate, letting anyone holding the device extend a vault
-     * straight from the lock screen.
-     */
-    private fun checkInAction(vaultId: String?): NotificationCompat.Action? {
-        if (vaultId == null) return null
-        val pendingIntent = PendingIntent.getActivity(
-            context,
-            // Distinct from the content intent's request code so the two PendingIntents are not
-            // treated as the same one and collapsed by FLAG_UPDATE_CURRENT.
-            notificationIdFor(vaultId) + CHECK_IN_ACTION_REQUEST_CODE_OFFSET,
-            checkInIntent(vaultId),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        return NotificationCompat.Action.Builder(
-            android.R.drawable.ic_lock_idle_lock,
-            CHECK_IN_ACTION_TITLE,
-            pendingIntent
-        ).build()
-    }
-
-    /**
-     * (Re)schedules the local check-in reminders for [vaultId], scaling the lead time to the
-     * vault's check-in interval instead of sending one generic reminder (#197).
-     *
-     * Both reminders are unique work keyed by vault ID and enqueued with
-     * [ExistingWorkPolicy.REPLACE], so calling this again after a check-in (or any other TTL
-     * change) simply re-times the pending reminders.
-     */
-    fun scheduleCheckInReminder(vaultId: String, ttlRemaining: Long?, checkInInterval: Long) {
-        val workManager = WorkManager.getInstance(context)
-        val primaryWork = REMINDER_WORK_PREFIX_PRIMARY + vaultId
-        val secondaryWork = REMINDER_WORK_PREFIX_SECONDARY + vaultId
-
-        if (ttlRemaining == null || ttlRemaining <= 0L) {
-            workManager.cancelUniqueWork(primaryWork)
-            workManager.cancelUniqueWork(secondaryWork)
-            return
+        if (lines.isNotEmpty()) {
+            val inboxStyle = NotificationCompat.InboxStyle()
+            lines.forEach(inboxStyle::addLine)
+            builder.setStyle(inboxStyle)
         }
 
-        workManager.enqueueUniqueWork(
-            primaryWork,
-            ExistingWorkPolicy.REPLACE,
-            reminderRequest(
-                vaultId = vaultId,
-                title = "Check-in Reminder",
-                body = "Your vault expires soon. Tap to check in and keep it active.",
-                delaySeconds = primaryReminderDelaySeconds(ttlRemaining, checkInInterval)
-            )
-        )
-
-        if (hasSecondaryReminder(ttlRemaining, checkInInterval)) {
-            workManager.enqueueUniqueWork(
-                secondaryWork,
-                ExistingWorkPolicy.REPLACE,
-                reminderRequest(
-                    vaultId = vaultId,
-                    title = "Check-in Urgent",
-                    body = "Your vault expires in about 2 hours. Check in now to prevent loss of access.",
-                    delaySeconds = secondaryReminderDelaySeconds(ttlRemaining)
-                )
-            )
-        } else {
-            workManager.cancelUniqueWork(secondaryWork)
-        }
+        nm.notify(summaryId, builder.build())
     }
-
-    /** Cancels any pending check-in reminders for [vaultId]. */
-    fun cancelCheckInReminders(vaultId: String) {
-        val workManager = WorkManager.getInstance(context)
-        workManager.cancelUniqueWork(REMINDER_WORK_PREFIX_PRIMARY + vaultId)
-        workManager.cancelUniqueWork(REMINDER_WORK_PREFIX_SECONDARY + vaultId)
-    }
-
-    private fun reminderRequest(vaultId: String, title: String, body: String, delaySeconds: Long) =
-        OneTimeWorkRequestBuilder<CheckInReminderWorker>()
-            .setInitialDelay(delaySeconds, TimeUnit.SECONDS)
-            .setInputData(
-                workDataOf(
-                    CheckInReminderWorker.KEY_VAULT_ID to vaultId,
-                    CheckInReminderWorker.KEY_TITLE to title,
-                    CheckInReminderWorker.KEY_BODY to body
-                )
-            )
-            .build()
 
     fun showQueuedActions(count: Int) {
         val intent = Intent(context, MainActivity::class.java).apply {
@@ -237,29 +213,74 @@ class NotificationHelper @Inject constructor(@ApplicationContext private val con
         val pi = PendingIntent.getActivity(context, QUEUED_NOTIFICATION_ID, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-        val body = if (count == 1) "1 request will be submitted when back online"
-                   else "$count requests will be submitted when back online"
+        val body = if (count == 1) context.getString(R.string.notification_queued_single)
+                   else context.getString(R.string.notification_queued_plural, count)
 
         val notification = NotificationCompat.Builder(context, QUEUED_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-            .setContentTitle("Request queued")
+            .setContentTitle(context.getString(R.string.notification_queued_title))
             .setContentText(body)
             .setOngoing(true)
             .setAutoCancel(false)
             .setContentIntent(pi)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setGroup(QUEUED_GROUP_KEY)
+            .setSortKey(sortKeyFor(null))
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
             .build()
 
-        context.getSystemService(NotificationManager::class.java)
-            .notify(QUEUED_NOTIFICATION_ID, notification)
+        val nm = context.getSystemService(NotificationManager::class.java)
+        nm.notify(QUEUED_NOTIFICATION_ID, notification)
+        showGroupSummary(nm, QUEUED_GROUP_KEY)
     }
 
     fun cancelQueuedActions() {
-        context.getSystemService(NotificationManager::class.java).cancel(QUEUED_NOTIFICATION_ID)
+        val nm = context.getSystemService(NotificationManager::class.java)
+        nm.cancel(QUEUED_NOTIFICATION_ID)
+        nm.cancel(summaryIdFor(QUEUED_GROUP_KEY))
+    }
+
+    fun showVaultExpiredNotification(vaultId: String, actionType: PendingActionType) {
+        val body = if (actionType == PendingActionType.CHECK_IN)
+            context.getString(R.string.notification_vault_expired_body_checkin)
+        else
+            context.getString(R.string.notification_vault_expired_body_request)
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (vaultId.isNotEmpty())
+                data = android.net.Uri.parse("ethosprotocol://vault/$vaultId/check-in")
+        }
+        val pi = PendingIntent.getActivity(context, notificationIdFor(vaultId), intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
+        val groupKey = EXPIRED_GROUP_KEY
+        val notification = NotificationCompat.Builder(context, EXPIRED_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setContentTitle(context.getString(R.string.notification_vault_expired_title))
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setGroup(groupKey)
+            .setSortKey(sortKeyFor(0L, vaultId))
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+            .build()
+
+        val nm = context.getSystemService(NotificationManager::class.java)
+        nm.notify(notificationIdFor(vaultId), notification)
+        showGroupSummary(nm, groupKey)
     }
 
     private fun createChannel(id: String, name: String, importance: Int) {
-        val channel = NotificationChannel(id, name, importance)
-        context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        val nm = context.getSystemService(NotificationManager::class.java)
+        val existing = nm.getNotificationChannel(id)
+        if (existing == null) {
+            val channel = NotificationChannel(id, name, importance)
+            channel.group = NOTIFICATION_CHANNEL_GROUP_ID
+            nm.createNotificationChannel(channel)
+        } else if (existing.group != NOTIFICATION_CHANNEL_GROUP_ID) {
+            existing.group = NOTIFICATION_CHANNEL_GROUP_ID
+            nm.createNotificationChannel(existing)
+        }
     }
 }

@@ -36,8 +36,10 @@ Exit codes:
 
 import argparse
 import base64
+import json
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 
 # A Base64-encoded SHA-256 digest: 43 payload characters plus one '=' pad.
 PIN_PATTERN = re.compile(r"^[A-Za-z0-9+/]{43}=$")
@@ -88,6 +90,36 @@ def source_default_pins(path):
     return [pin.strip() for pin in QUOTED.findall(match.group(1)) if pin.strip()]
 
 
+def shared_pins(path):
+    """Returns the canonical pin set from shared/cert-pins.json, or None when absent.
+
+    The file is the single source of truth both platform inputs are generated from:
+    `{"pins": ["<base64 sha-256 spki>", ...]}`.
+    """
+    raw = read(path)
+    if not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("shared pin file {} is not valid JSON: {}".format(path, exc))
+    if not isinstance(data, dict):
+        raise ValueError("shared pin file {} must be a JSON object".format(path))
+    pins = data.get("pins")
+    if not isinstance(pins, list):
+        raise ValueError(
+            "shared pin file {} must contain a 'pins' array".format(path))
+    result = []
+    for pin in pins:
+        if not isinstance(pin, str):
+            raise ValueError(
+                "shared pin file {} contains a non-string pin: {!r}".format(path, pin))
+        stripped = pin.strip()
+        if stripped:
+            result.append(stripped)
+    return result
+
+
 def placeholder_reason(pin):
     """Returns why `pin` is unusable, or None when it looks like a real pin."""
     if "PLACEHOLDER" in pin.upper():
@@ -108,7 +140,64 @@ def placeholder_reason(pin):
     return None
 
 
-def verify(build_type, build_config, source, warn_if_unconfigured=False):
+def parse_certificate_expiry(raw):
+    """Parses YYYY-MM-DD or ISO-8601 timestamps into UTC-aware datetimes."""
+    value = (raw or "").strip()
+    if not value:
+        raise ValueError("certificate expiry must not be empty")
+
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            parsed = datetime.strptime(value, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(
+                "certificate expiry must be ISO-8601 or YYYY-MM-DD, got "
+                f"{raw!r}"
+            ) from exc
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    else:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed
+
+
+def check_certificate_expiry(certificate_expiry, warning_days=60, fail_days=14):
+    if not certificate_expiry:
+        return 0
+
+    try:
+        expires_at = parse_certificate_expiry(certificate_expiry)
+    except ValueError as exc:
+        error(f"Invalid certificate expiry '{certificate_expiry}': {exc}")
+        return 1
+
+    now = datetime.now(timezone.utc)
+    remaining = expires_at - now
+    if remaining <= timedelta(0):
+        error(
+            "Configured certificate expiry is in the past: {} (today is {}). "
+            "Rotate it before release.".format(expires_at.isoformat(), now.isoformat())
+        )
+        return 1
+
+    if remaining <= timedelta(days=warning_days):
+        message = (
+            "Current certificate expires on {} ({} days remaining). Rotate the "
+            "certificate before it falls within {} days."
+        ).format(expires_at.date().isoformat(), remaining.days, warning_days)
+        if remaining <= timedelta(days=fail_days):
+            error(message)
+            return 1
+        warn(message)
+    return 0
+
+
+def verify(build_type, build_config, source, warn_if_unconfigured=False,
+           certificate_expiry=None, expiry_warning_days=60, expiry_fail_days=14,
+           shared_pins_file=None):
     if build_type != "release":
         print("Build type '{}' is not gated — pinning may legitimately be "
               "disabled outside release builds.".format(build_type))
@@ -120,6 +209,14 @@ def verify(build_type, build_config, source, warn_if_unconfigured=False):
     if not configured:
         pins = source_default_pins(source)
         origin = "CertificatePinner compiled-in pins"
+
+    canonical = None
+    if shared_pins_file:
+        try:
+            canonical = shared_pins(shared_pins_file)
+        except ValueError as exc:
+            error(str(exc))
+            return 1
 
     # An explicitly configured pin set is always gated hard. Only the "nothing configured
     # anywhere" case can be downgraded, and only when the caller states this release build
@@ -142,11 +239,44 @@ def verify(build_type, build_config, source, warn_if_unconfigured=False):
             problems.append(
                 "Release certificate pin '{}' (from {}) {}.".format(pin, origin, reason)
             )
+    # The single-source file is what every platform is generated from (#738): a
+    # placeholder there ships everywhere even when the build config is still in sync.
+    if canonical is not None:
+        for pin in canonical:
+            reason = placeholder_reason(pin)
+            if reason:
+                problems.append(
+                    "Shared pin '{}' (from {}) {}.".format(pin, shared_pins_file, reason)
+                )
+
+    # The generated platform inputs must match the single-source pin set exactly.
+    if canonical is not None and pins:
+        if set(pins) != set(canonical):
+            missing = sorted(set(canonical) - set(pins))
+            extra = sorted(set(pins) - set(canonical))
+            detail = []
+            if missing:
+                detail.append("missing from {}: {}".format(origin, ", ".join(missing)))
+            if extra:
+                detail.append("not in {}: {}".format(shared_pins_file, ", ".join(extra)))
+            problems.append(
+                "Generated certificate pins ({}) do not match the canonical pin set in "
+                "{} ({}). Regenerate the platform inputs from the shared file.".format(
+                    origin, shared_pins_file, "; ".join(detail))
+            )
 
     if problems:
         for problem in problems:
             annotate(problem + suffix)
         return 0 if advisory else 1
+
+    expiry_code = check_certificate_expiry(
+        certificate_expiry,
+        warning_days=expiry_warning_days,
+        fail_days=expiry_fail_days,
+    )
+    if expiry_code:
+        return expiry_code
 
     print("Release certificate pins OK ({} pin(s) from {}).".format(len(pins), origin))
     return 0
@@ -160,11 +290,30 @@ def main(argv=None):
                         help="Path to the generated BuildConfig.java for that build type.")
     parser.add_argument("--source", required=True,
                         help="Path to CertificatePinning.kt (source of the compiled-in pins).")
+    parser.add_argument("--shared-pins", default=None,
+                        help="Path to shared/cert-pins.json, the canonical pin set the "
+                             "generated platform inputs must match.")
     parser.add_argument("--warn-if-unconfigured", action="store_true",
                         help="Report (rather than fail on) placeholder pins when no pin set "
                              "was configured at all — for release builds that cannot ship.")
+    parser.add_argument("--certificate-expiry",
+                        default=None,
+                        help="Documented certificate expiry date in YYYY-MM-DD or ISO-8601 format.")
+    parser.add_argument("--expiry-warning-days", type=int, default=60,
+                        help="Warn when the certificate has fewer than this many days remaining.")
+    parser.add_argument("--expiry-fail-days", type=int, default=14,
+                        help="Fail the build when the certificate has fewer than this many days remaining.")
     args = parser.parse_args(argv)
-    return verify(args.build_type, args.build_config, args.source, args.warn_if_unconfigured)
+    return verify(
+        args.build_type,
+        args.build_config,
+        args.source,
+        args.warn_if_unconfigured,
+        certificate_expiry=args.certificate_expiry,
+        expiry_warning_days=args.expiry_warning_days,
+        expiry_fail_days=args.expiry_fail_days,
+        shared_pins_file=args.shared_pins,
+    )
 
 
 if __name__ == "__main__":

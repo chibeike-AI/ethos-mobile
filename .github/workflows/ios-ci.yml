@@ -10,11 +10,21 @@ defaults:
   run:
     working-directory: ios/EthosProtocol
 
+# Read-only by default. A job that needs more scope must say so itself.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Only PR runs are superseded; scheduled and push runs keep their results.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-test:
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Runs before any Xcode toolchain/build work: this only needs the
       # checked-out sources (the script itself + the target Info.plists),
@@ -33,11 +43,19 @@ jobs:
       # untouched, matching PinningDelegate's documented "empty pins disables
       # pinning for local dev" design (see check_tls_pinning.py).
       - name: Verify TLS certificate pinning is configured (Release)
+        env:
+          ETHOS_CERTIFICATE_EXPIRY: ${{ vars.ETHOS_CERTIFICATE_EXPIRY }}
         run: |
-          python3 "$GITHUB_WORKSPACE/.github/scripts/check_tls_pinning.py" \
-            --configuration Release \
-            --target "EthosProtocol:EthosProtocol/Info.plist" \
+          ARGS=(
+            --configuration Release
+            --target "EthosProtocol:EthosProtocol/Info.plist"
             --target "TTLWidget:TTLWidget/Info.plist"
+          )
+          if [ -n "$ETHOS_CERTIFICATE_EXPIRY" ]; then
+            ARGS+=(--certificate-expiry "$ETHOS_CERTIFICATE_EXPIRY")
+          fi
+
+          python3 "$GITHUB_WORKSPACE/.github/scripts/check_tls_pinning.py" "${ARGS[@]}"
 
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode.app
@@ -88,7 +106,7 @@ jobs:
       - name: Review dependency changes for high severity vulnerabilities
         if: github.event_name == 'pull_request'
         continue-on-error: true
-        uses: actions/dependency-review-action@v4
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5
         # Non-blocking: dependency-review requires the Dependency graph feature
         # to be enabled in repo settings (Settings → Security → Code security).
         # If it is disabled the action errors with "not supported on this
@@ -97,10 +115,20 @@ jobs:
           fail-on-severity: high
           license-check: false
 
+      # Prevent CI-based XCTest skips from growing beyond the documented set.
+      - name: Check iOS CI skip budget
+        working-directory: ${{ github.workspace }}
+        run: python3 .github/scripts/check_ios_ci_skips.py
+
+      # Fails when code writes to UIPasteboard.general outside SensitiveClipboard,
+      # which would bypass the auto-clear and expiry logic (#270, #643).
+      - name: Check direct pasteboard writes
+        working-directory: ${{ github.workspace }}
+        run: python3 scripts/check_pasteboard_writes.py
+
       # Runs the existing EthosProtocolTests XCTest target against the SPM
       # package (Package.swift) — deliberately BEFORE the Xcode project is
       # generated below (see below for why order matters).
-      #
       # Uses the "EthosProtocol-Package" scheme, not "EthosProtocol": SwiftPM
       # auto-generates one scheme per *product* plus one aggregate
       # "<manifest-name>-Package" scheme covering every target in the
@@ -121,20 +149,83 @@ jobs:
       # frameworks (BackgroundTasks, WidgetKit, UIKit) that don't compile
       # for swift test's default macOS host destination.
       - name: Test (iOS Simulator)
-        # GitHub Actions sets CI=true for this shell, but that does NOT reach
-        # the Simulator-hosted xctest process — it runs in its own sandboxed
-        # environment, not inherited from the invoking shell. xcodebuild's
-        # documented TEST_RUNNER_ prefix is what actually forwards a variable
-        # into the test host (stripping the prefix), which is what
-        # EthosProtocolTests.swift / ICloudSyncServiceTests.swift check via
-        # ProcessInfo.processInfo.environment["CI"] to skip tests that need a
-        # signed, hosted app process (Keychain / UNUserNotificationCenter /
-        # NSUbiquitousKeyValueStore) that a bare SPM test bundle doesn't have.
+        # Forward CI into the SPM test host so only the documented tests that
+        # still require unavailable Keychain or notification authorization are
+        # skipped. The skip budget above prevents that list from growing silently.
         run: |
           TEST_RUNNER_CI=true xcodebuild test \
             -scheme EthosProtocol-Package \
             -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" \
-            -skipMacroValidation
+            -skipMacroValidation \
+            -enableCodeCoverage YES
+
+      - name: Collect code coverage (SPM tests)
+        working-directory: ios/EthosProtocol
+        run: |
+          PROFDATA=$(find ~/Library/Developer/Xcode/DerivedData -name "default.profdata" -type f -print -quit 2>/dev/null || true)
+          BINARY=$(find ~/Library/Developer/Xcode/DerivedData -name "EthosProtocol" -type f -print -quit 2>/dev/null || true)
+
+          if [ -z "$PROFDATA" ] || [ -z "$BINARY" ]; then
+            echo "::warning::Code coverage data collection skipped (profdata or binary not found)"
+            exit 0
+          fi
+
+          xcrun llvm-cov export \
+            -ignore-filename-regex=".build" \
+            -format=lcov \
+            -instr-profile="$PROFDATA" \
+            "$BINARY" \
+            > coverage.lcov 2>/dev/null
+
+          xcrun llvm-cov export \
+            -ignore-filename-regex=".build" \
+            -json \
+            -instr-profile="$PROFDATA" \
+            "$BINARY" \
+            > coverage.json 2>/dev/null
+
+      - name: Check code coverage threshold (40% minimum for SPM)
+        working-directory: ios/EthosProtocol
+        run: |
+          python3 << 'EOF'
+          import json
+          import sys
+
+          THRESHOLD = 40
+
+          try:
+              with open('coverage.json', 'r') as f:
+                  data = json.load(f)
+          except FileNotFoundError:
+              print("::warning::coverage.json not found — coverage check skipped (profdata unavailable on this runner)")
+              sys.exit(0)
+          except json.JSONDecodeError as e:
+              print(f"::error::Failed to parse coverage.json: {e}")
+              sys.exit(1)
+
+          try:
+              coverage = data['data'][0]['totals']['lines']['percent']
+          except (KeyError, IndexError):
+              print("::warning::Unexpected coverage.json structure — check skipped")
+              sys.exit(0)
+
+          print(f"iOS SPM code coverage: {coverage:.1f}%")
+          if coverage < THRESHOLD:
+              print(f"::error::Code coverage ({coverage:.1f}%) is below the {THRESHOLD}% minimum threshold. Please add tests.")
+              sys.exit(1)
+          else:
+              print(f"✓ Code coverage meets minimum threshold ({THRESHOLD}%)")
+          EOF
+
+      - name: Upload iOS coverage to Codecov
+        if: always()
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        with:
+          files: ios/EthosProtocol/coverage.lcov
+          flags: ios
+          name: ios-spm
+          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Assert VaultWebSocketClient stub is gone (#179)
         # Fails the build if any Swift source file still references the deleted
@@ -173,6 +264,10 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             -skipMacroValidation
 
+      - name: Measure app size
+        run: |
+          python3 "$GITHUB_WORKSPACE/.github/scripts/track_build_size.py" ios "${{ vars.IOS_BASE_SIZE_MB }}"
+
       # Runs hosted tests that require a real app process (Keychain, UNUserNotificationCenter).
       # These tests are in EthosProtocolTests target within the Xcode project, not in the SPM
       # test bundle, because they need TEST_HOST (real app host entitlements/process).
@@ -191,3 +286,107 @@ jobs:
             -scheme EthosProtocolTests \
             -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" \
             -skipMacroValidation
+
+  # ── UI Automation Tests (#441) ────────────────────────────────────────────
+  # Runs the XCUITest suite (Tests/UI/) against a booted iOS Simulator.
+  #
+  # This job is intentionally marked continue-on-error: true for two reasons:
+  #   1. XCUITest requires the app to be installed and running inside a fully
+  #      booted simulator. In certain macos-latest runner configurations the
+  #      simulator environment is non-deterministically unavailable, causing
+  #      spurious failures that don't reflect real regressions.
+  #   2. Several tests are auth-gated and skip gracefully when the app doesn't
+  #      support the UI_TEST_MOCK_AUTHENTICATED launch-environment flag yet.
+  #      Once the app-side mock-auth support is in place, this flag can be
+  #      tightened (continue-on-error: false) to enforce the full suite.
+  #
+  # The job always runs after build-and-test (needs:) so it never starts
+  # against a build that is already known to be broken.
+  ui-tests:
+    needs: build-and-test
+    runs-on: macos-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: ios/EthosProtocol
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+
+      # Resolve the newest available iPhone simulator to a concrete UDID.
+      # Using a hard-coded "OS=latest" destination breaks whenever the runner
+      # image changes and a runtime disappears — the same approach used in
+      # build-and-test avoids that fragility.
+      - name: Select iOS Simulator destination
+        id: simulator
+        run: |
+          SIMULATOR=$(xcrun simctl list devices available \
+            | sed -n '/^-- iOS/,$p' \
+            | grep -E '^ +iPhone' \
+            | tail -1)
+          UDID=$(echo "$SIMULATOR" | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
+
+          if [ -z "$UDID" ]; then
+            echo "::warning::No available iPhone simulator found — UI tests will be skipped."
+            echo "udid=" >> "$GITHUB_OUTPUT"
+          else
+            echo "Using simulator: $SIMULATOR"
+            echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      # The XcodeGen-generated project is required for xcodebuild to resolve
+      # the EthosProtocol *app* scheme (the SPM Package.swift only produces
+      # library products, not an installable .app that XCUITest can launch).
+      - name: Generate Xcode project (XcodeGen)
+        run: |
+          mkdir -p Xcode
+          xcodegen generate --project Xcode
+
+      # Boot the simulator explicitly before xcodebuild so it is ready when
+      # the test process tries to install the app. Without this, xcodebuild
+      # sometimes times out waiting for the simulator to finish booting.
+      - name: Boot simulator
+        if: steps.simulator.outputs.udid != ''
+        run: |
+          xcrun simctl boot "${{ steps.simulator.outputs.udid }}" || true
+          xcrun simctl bootstatus "${{ steps.simulator.outputs.udid }}" -b
+
+      # Run only the UI test target. The -only-testing flag scopes xcodebuild
+      # to the EthosProtocolUITests bundle so unit tests are not re-executed
+      # here (they ran in build-and-test above).
+      #
+      # UI_TEST_MOCK_AUTHENTICATED is forwarded as a TEST_RUNNER_ variable so
+      # the simulator-hosted app process receives it. This is the same pattern
+      # used for TEST_RUNNER_CI in the hosted unit-test step above.
+      - name: Run UI Tests (iOS Simulator)
+        if: steps.simulator.outputs.udid != ''
+        run: |
+          TEST_RUNNER_UI_TEST_MOCK_AUTHENTICATED=1 \
+          TEST_RUNNER_UI_TEST_SEED_VAULTS=1 \
+          xcodebuild test \
+            -project Xcode/EthosProtocol.xcodeproj \
+            -scheme EthosProtocol \
+            -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" \
+            -only-testing:EthosProtocolUITests \
+            -skipMacroValidation \
+            -resultBundlePath ui-test-results.xcresult
+
+  # Guards the ui-tests continue-on-error exemption (#574). The exemption is dated here and
+  # this job fails once that date has passed, so it cannot stay in place without a decision.
+  ui-tests-exemption-expiry:
+    name: ui-tests exemption expiry
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fail once the ui-tests exemption expires
+        run: |
+          if [ "$(date -u +%F)" > "2026-12-31" ]; then
+            echo "::error::ui-tests has continue-on-error set and its expiry (2026-12-31) has passed. Make the job blocking."
+            exit 1
+          fi

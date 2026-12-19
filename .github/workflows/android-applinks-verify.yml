@@ -4,19 +4,31 @@ on:
   push:
     branches: [main]
     paths:
-      # Re-run if the manifest or the verification script itself changes.
+      # Re-run if the manifest, the verification script, the hosted
+      # assetlinks.json, or the shared cert pins change.
       - "android/app/src/main/AndroidManifest.xml"
       - "scripts/verify_assetlinks.sh"
+      - ".well-known/assetlinks.json"
+      - "shared/cert-pins.json"
+      - "android/app/src/main/java/**/SignatureVerifier.kt"
   pull_request:
     branches: [main]
     paths:
       - "android/app/src/main/AndroidManifest.xml"
       - "scripts/verify_assetlinks.sh"
+      - ".well-known/assetlinks.json"
+      - "shared/cert-pins.json"
+      - "android/app/src/main/java/**/SignatureVerifier.kt"
   # Daily scheduled run catches any server-side drift in assetlinks.json
   # without needing a code push.
   schedule:
     - cron: "0 6 * * *"   # 06:00 UTC daily
   workflow_dispatch:       # allow manual re-runs
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Only PR runs are superseded; scheduled and push runs keep their results.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify-assetlinks:
@@ -28,7 +40,19 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Verify signing fingerprint consistency (Play / assetlinks / verifier)
+        env:
+          # Service-account JSON key with Play Developer API access to the app.
+          # Leave unset to skip the Play API comparison (the local
+          # assetlinks.json <-> shared/cert-pins.json check still runs).
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          PLAY_PACKAGE_NAME: com.ethosprotocol
+          ASSETLINKS_FILE: .well-known/assetlinks.json
+          CERT_PINS_FILE: shared/cert-pins.json
+          SIGNATURE_VERIFIER_FILE: android/app/src/main/java/com/ethosprotocol/security/SignatureVerifier.kt
+        run: bash scripts/verify_signing_fingerprint.sh
 
       - name: Verify assetlinks.json
         env:
@@ -45,15 +69,30 @@ jobs:
           CERT_FINGERPRINTS: ${{ secrets.ANDROID_CERT_SHA256 }}
         run: bash scripts/verify_assetlinks.sh
 
+      # The check stays red for as long as the hosted file is wrong (or the domain
+      # isn't live yet), so filing a fresh issue on every scheduled run buried the
+      # tracker in duplicates. Comment on the open alert instead, and only open a
+      # new one when none exists.
       - name: Alert on failure (scheduled run)
         if: failure() && github.event_name == 'schedule'
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
+            const title = "⚠️ assetlinks.json verification failed (scheduled check)";
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            const existing = await github.rest.search.issuesAndPullRequests({
+              q: `repo:${context.repo.owner}/${context.repo.repo} is:issue is:open in:title "${title}"`,
+            });
+            if (existing.data.items.some(issue => issue.title === title)) {
+              console.log("An open alert issue already exists — skipping creation to avoid duplicates.");
+              return;
+            }
+
             await github.rest.issues.create({
               owner: context.repo.owner,
               repo:  context.repo.repo,
-              title: "⚠️ assetlinks.json verification failed (scheduled check)",
+              title,
               body: [
                 "The daily Android App Links verification job failed.",
                 "",
@@ -62,15 +101,18 @@ jobs:
                 "links. Users tapping `https://ethos-protocol.app/accept?vault_id=...` may be",
                 "routed to the browser instead of the app.",
                 "",
-                `Workflow run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+                `Workflow run: ${runUrl}`,
                 "",
                 "Possible causes:",
+                "- `ethos-protocol.app` not resolving yet (no DNS record / domain not live)",
                 "- assetlinks.json removed or unreachable (HTTP non-200)",
                 "- Package name `com.ethosprotocol` no longer listed",
                 "- `delegate_permission/common.handle_all_urls` relation removed",
                 "- Certificate fingerprint rotated without updating assetlinks.json",
+                "- Play App Signing certificate no longer matches assetlinks.json /",
+                "  SignatureVerifier.EXPECTED_CERT_SHA256 (shared/cert-pins.json)",
                 "",
-                "Related: #94, #63"
+                "Related: #94, #63, #595"
               ].join("\n"),
               labels: ["bug", "android", "ci"]
             });

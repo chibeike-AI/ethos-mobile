@@ -26,6 +26,13 @@ name: EthosProtocol
 configs:
   Debug: debug
   Release: release
+  # Staging mirrors Release (minification on, pinning configurable) but points at
+  # the staging API endpoint. API_BASE_URL and TLS_PUBLIC_KEY_PINS are overridden
+  # per-target in the settings.configs block below. The Staging configuration uses
+  # the same underlying xcode-configuration type as Release so that it inherits all
+  # release optimisations and catches ProGuard-equivalent dead-code stripping issues
+  # before a production build is cut.
+  Staging: release
 
 settings:
   base:
@@ -36,6 +43,31 @@ settings:
     # for each target. Find it at https://developer.apple.com/account/#/membership.
     # Deliberately left blank — do NOT fill this in with a placeholder/fake ID.
     DEVELOPMENT_TEAM: ""
+    # #170/#593: certificate pins for api.ethos-protocol.app. Both Info.plists expand
+    # these into their TLS_PUBLIC_KEY_PINS array, so a pin rotation is a build-setting
+    # change rather than a plist edit, and can differ per build configuration.
+    #
+    # The pin set is single-sourced in shared/cert-pins.json. Do NOT hand-edit the
+    # values below: .github/scripts/generate_cert_pins.py reads that JSON and rewrites
+    # these two lines (and the Android buildConfigField in android/app/build.gradle.kts)
+    # so both platforms stay in sync. Rotate a pin by editing shared/cert-pins.json and
+    # re-running the generator, then commit the regenerated files.
+    #
+    #   python3 .github/scripts/generate_cert_pins.py
+    #
+    # The generated values can still be overridden on the build invocation (or in
+    # Xcode's build settings / an .xcconfig) if needed:
+    #
+    #   xcodebuild -configuration Release \
+    #     TLS_PUBLIC_KEY_PIN_CURRENT=<base64 SPKI SHA-256> \
+    #     TLS_PUBLIC_KEY_PIN_BACKUP=<base64 SPKI SHA-256>
+    #
+    # Left blank here on purpose: PinningDelegate ignores empty entries, so an
+    # unconfigured build has pinning disabled (the documented local-dev behavior).
+    # Release builds are gated by .github/scripts/check_tls_pinning.py, which also
+    # asserts the generated iOS and Android pin sets match.
+    TLS_PUBLIC_KEY_PIN_CURRENT: ""
+    TLS_PUBLIC_KEY_PIN_BACKUP: ""
 
 targets:
   EthosProtocol:
@@ -48,6 +80,9 @@ targets:
       - path: Sources/Services
       - path: Sources/ViewModels
       - path: Sources/Views
+    resources:
+      # #771: App Store privacy manifest (required-reason API declarations).
+      - path: EthosProtocol/PrivacyInfo.xcprivacy
     info:
       # INFOPLIST_FILE and CODE_SIGN_ENTITLEMENTS are both plain SRCROOT-
       # relative build settings. SRCROOT is the generated .xcodeproj's own
@@ -63,6 +98,21 @@ targets:
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1,2"
+      configs:
+        # Staging: point at the staging API and use a distinct bundle ID so the
+        # staging and production apps can be installed side-by-side on a device.
+        # API_BASE_URL is injected at build time via xcodebuild's
+        # `STAGING_API_BASE_URL` xcconfig/command-line override; it falls back to
+        # the staging subdomain if not supplied (so the plist is never blank).
+        # TLS pins are left empty: the staging certificate is separate from
+        # production and check_tls_pinning.py only gates the Release configuration.
+        Staging:
+          PRODUCT_BUNDLE_IDENTIFIER: com.ethosprotocol.staging
+          PRODUCT_NAME: "EthosProtocol Staging"
+          # Expand from a build setting so CI can inject it without editing this file:
+          #   xcodebuild -configuration Staging STAGING_API_BASE_URL=https://...
+          # Falls back to the staging subdomain convention when not set.
+          STAGING_API_BASE_URL: "https://staging-api.ethos-protocol.app/v1"
     dependencies:
       - target: TTLWidget
         embed: true
@@ -104,6 +154,9 @@ targets:
       # APIClient's private convenience init() builds its URLSession with a
       # PinningDelegate, defined here.
       - path: Sources/Services/CertificatePinning.swift
+    resources:
+      # #771: App Store privacy manifest for the widget extension.
+      - path: TTLWidget/PrivacyInfo.xcprivacy
     info:
       # See the EthosProtocol target's info.path comment above.
       path: ../TTLWidget/Info.plist
@@ -117,6 +170,17 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1,2"
         SKIP_INSTALL: true
+      configs:
+        # Staging: distinct bundle ID to match the .staging host app suffix.
+        # TTLWidget reads API_BASE_URL from its own Info.plist (Bundle.main resolves
+        # to the extension bundle, not the host app), so the staging URL must also
+        # be set here. The Info.plist API_BASE_URL key is overridden at build time
+        # via the STAGING_API_BASE_URL xcconfig/command-line setting (same as the
+        # host app target above).
+        Staging:
+          PRODUCT_BUNDLE_IDENTIFIER: com.ethosprotocol.staging.TTLWidget
+          PRODUCT_NAME: "TTLWidget Staging"
+          STAGING_API_BASE_URL: "https://staging-api.ethos-protocol.app/v1"
 
   EthosProtocolTests:
     type: bundle.unit-test

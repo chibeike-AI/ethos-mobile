@@ -17,11 +17,25 @@ import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.plugins.logging.*
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.request.*
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import android.util.Base64
+import android.os.SystemClock
+import com.ethosprotocol.utils.PerformanceMonitor
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import java.security.SecureRandom
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import javax.inject.Inject
 import javax.inject.Singleton
 import javax.net.ssl.SSLContext
@@ -60,20 +74,29 @@ class ApiClient(
     engine: HttpClientEngine = Android.create {
         sslManager = { httpsURLConnection ->
             val systemTm = getSystemTrustManager()
-            if (systemTm != null) {
-                val pinner = CertificatePinner()
-                val pinningTm = PinningTrustManager(pinner, systemTm)
-                val sslContext = SSLContext.getInstance("TLS")
-                sslContext.init(null, arrayOf<TrustManager>(pinningTm), null)
-                httpsURLConnection.sslSocketFactory = sslContext.socketFactory
-            }
+                ?: throw IllegalStateException(
+                    "Unable to obtain the system X509TrustManager; refusing to proceed " +
+                        "without certificate pinning (#592)."
+                )
+            val pinner = CertificatePinner()
+            val pinningTm = PinningTrustManager(pinner, systemTm)
+            val sslContext = SSLContext.getInstance("TLS")
+            sslContext.init(null, arrayOf<TrustManager>(pinningTm), null)
+            httpsURLConnection.sslSocketFactory = sslContext.socketFactory
         }
     },
-    private val retryPolicy: RetryPolicy = RetryPolicy.networkDefault
+    private val retryPolicy: RetryPolicy = RetryPolicy.networkDefault,
+    private val timeoutConfig: ApiTimeoutConfig = ApiTimeoutConfig.fromEnvironment(),
+    private val circuitBreaker: ApiCircuitBreaker = ApiCircuitBreaker()
 ) {
     companion object {
         private const val TAG = "ApiClient"
+        private const val API_VERSION = "2026-09-24"
+        private val USER_AGENT = "EthosProtocol/${BuildConfig.VERSION_NAME} (Android)"
     }
+
+    private val requestDedupMutex = Mutex()
+    private val inFlightGetRequests = mutableMapOf<String, CompletableDeferred<ApiResult<Any?>?>>()
 
     // internal (not private): VaultEventSocket reuses this same client/connection pool
     // to open the `/ws` connection documented in shared/api-contract.md, rather than
@@ -83,20 +106,24 @@ class ApiClient(
             json(Json { ignoreUnknownKeys = true; isLenient = true })
         }
         install(Logging) {
-            // Logging Redaction Policy (#111) — see shared/api-contract.md §Logging Redaction Policy.
+            // Logging Redaction Policy (#111, #279) — see shared/api-contract.md §Logging Redaction Policy.
             // Full request/response bodies (bearer token, 2FA secrets, vault balances, beneficiary
             // addresses, acceptance tokens) must never be written to logcat in any build.
             // LogLevel.INFO logs only HTTP method + URL + status — no body, no sensitive headers.
             // LogLevel.NONE in release ensures zero leakage even if a future log level change
             // is accidentally introduced in debug code that ships to release.
+            //
+            // If this level is ever raised to LogLevel.HEADERS or LogLevel.ALL (debug only),
+            // wrap output through LogRedactor.redactHeaders() / LogRedactor.redactString()
+            // (see com.ethosprotocol.security.LogRedactor) before any write to logcat.
             level = if (BuildConfig.DEBUG) LogLevel.INFO else LogLevel.NONE
         }
         // No timeouts were configured previously, so a stalled connection (e.g. dead wifi
         // captive portal) could hang a request — and the caller's loading state — forever.
         install(HttpTimeout) {
-            requestTimeoutMillis = 30_000
-            connectTimeoutMillis = 15_000
-            socketTimeoutMillis = 30_000
+            requestTimeoutMillis = timeoutConfig.requestTimeoutMillis
+            connectTimeoutMillis = timeoutConfig.connectTimeoutMillis
+            socketTimeoutMillis = timeoutConfig.socketTimeoutMillis
         }
         install(WebSockets)
     }
@@ -105,7 +132,16 @@ class ApiClient(
     // shared/api-contract.md) for VaultEventSocket.
     internal fun webSocketUrl(vaultId: String): String {
         val wsBase = baseUrl.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
-        return "$wsBase/ws?vault_id=$vaultId"
+        return "$wsBase/ws?vault_id=${vaultPathSegment(vaultId)}"
+    }
+
+    // #597: Vault IDs are interpolated into request paths, so an ID containing `/`, `?`
+    // or `..` would silently retarget the request at a different endpoint. Validate the
+    // format once here (the boundary every ID passes through) and percent-encode the
+    // segment so it can never escape its path position.
+    private fun vaultPathSegment(id: String): String {
+        require(VaultDeepLinkParser.isValidVaultId(id)) { "Invalid vault ID" }
+        return encodeURLPathPart(id)
     }
 
     // Auth
@@ -120,6 +156,23 @@ class ApiClient(
     suspend fun completeRecovery(req: RecoveryCompleteRequest): ApiResult<Unit> =
         post("/auth/recovery/complete", req)
 
+    // Sessions (#208)
+    suspend fun listSessions(): ApiResult<List<Session>> = get("/auth/sessions")
+
+    // "Sign out this device" for a specific session (may be the caller's own current session).
+    suspend fun revokeSession(id: String): ApiResult<Unit> =
+        delete("/auth/sessions/${vaultPathSegment(id)}", Unit)
+
+    // "Sign out all other devices" — revokes every session except the one making this call.
+    suspend fun revokeOtherSessions(): ApiResult<Unit> = delete("/auth/sessions", Unit)
+
+    // Passkey credential management (#206) — an account is not limited to a single passkey,
+    // so listCredentials() always returns a list.
+    suspend fun listCredentials(): ApiResult<List<PasskeyCredential>> = get("/auth/credentials")
+
+    suspend fun revokeCredential(credentialId: String): ApiResult<Unit> =
+        delete("/auth/credentials/$credentialId", Unit)
+
     // Vaults
     suspend fun listVaults(): ApiResult<List<Vault>> = get("/vaults")
 
@@ -129,45 +182,85 @@ class ApiClient(
      * Continue while [VaultPage.hasMore] == true.
      */
     suspend fun listVaults(limit: Int = 20, after: String? = null): ApiResult<VaultPage> {
-        val path = buildString {
-            append("/vaults?limit=$limit")
-            if (after != null) append("&after=$after")
-        }
+        // #599: shared/api-contract.md §Pagination defines limit as 1..100; clamp rather
+        // than send a value the server must reject or silently reinterpret.
+        val clampedLimit = limit.coerceIn(1, 100)
+        // Cursors are opaque server-issued strings, so they must be percent-encoded:
+        // a raw cursor containing '&', '+', '=' or '#' would otherwise alter the query
+        // and silently skip or repeat results on the next page.
+        val path = URLBuilder("/vaults").apply {
+            parameters.append("limit", clampedLimit.toString())
+            if (after != null) parameters.append("after", after)
+        }.buildString()
         return get(path)
     }
-    suspend fun getVault(id: String): ApiResult<Vault> = get("/vaults/$id")
-    suspend fun createVault(req: CreateVaultRequest): ApiResult<Vault> = post("/vaults", req)
-    suspend fun checkIn(vaultId: String): ApiResult<Unit> = post("/vaults/$vaultId/checkin", Unit)
+    suspend fun getVault(id: String): ApiResult<Vault> = get("/vaults/${vaultPathSegment(id)}")
+
+    /** Latest and minimum supported app versions (#725). */
+    suspend fun getAppVersion(): ApiResult<AppVersionInfo> = get("/app/version")
+
+    /**
+     * Activity history for a vault (#217). Pass [after] = page.nextCursor for the next page.
+     * The cursor is percent-encoded via URLBuilder, matching [listVaults].
+     */
+    suspend fun getVaultHistory(vaultId: String, after: String? = null): ApiResult<VaultHistoryPage> {
+        val path = URLBuilder("/vaults/${vaultPathSegment(vaultId)}/history").apply {
+            if (after != null) parameters.append("after", after)
+        }.buildString()
+        return get(path)
+    }
+    suspend fun createVault(req: CreateVaultRequest, idempotencyKey: String? = null): ApiResult<Vault> =
+        post("/vaults", req, idempotencyKey = idempotencyKey)
+    suspend fun checkIn(vaultId: String, idempotencyKey: String? = null): ApiResult<Unit> =
+        post("/vaults/${vaultPathSegment(vaultId)}/checkin", Unit, idempotencyKey = idempotencyKey)
     suspend fun deposit(vaultId: String, amount: Long): ApiResult<Vault> =
-        post("/vaults/$vaultId/deposit", mapOf("amount" to amount))
+        post("/vaults/${vaultPathSegment(vaultId)}/deposit", mapOf("amount" to amount))
     suspend fun withdraw(vaultId: String, amount: Long): ApiResult<Vault> =
-        post("/vaults/$vaultId/withdraw", mapOf("amount" to amount))
+        post("/vaults/${vaultPathSegment(vaultId)}/withdraw", mapOf("amount" to amount))
 
     // Beneficiary
     // token: the acceptance token parsed from the /accept deep-link URL
     // (e.g. https://ethos-protocol.app/vaults/{id}/accept?token=<token>).
     // Required by the server — see shared/api-contract.md §POST /vaults/{id}/accept.
     suspend fun acceptBeneficiary(vaultId: String, token: String): ApiResult<Unit> =
-        post("/vaults/$vaultId/accept", BeneficiaryAcceptRequest(vaultId = vaultId, token = token))
+        post("/vaults/${vaultPathSegment(vaultId)}/accept", BeneficiaryAcceptRequest(vaultId = vaultId, token = token))
     suspend fun updateBeneficiary(vaultId: String, newBeneficiary: String): ApiResult<Vault> =
-        post("/vaults/$vaultId/beneficiary", BeneficiaryUpdateRequest(newBeneficiary))
+        post("/vaults/${vaultPathSegment(vaultId)}/beneficiary", BeneficiaryUpdateRequest(newBeneficiary))
 
     // 2FA
-    suspend fun get2FAStatus(vaultId: String): ApiResult<TwoFactorStatus> = get("/vaults/$vaultId/2fa/status")
+    suspend fun get2FAStatus(vaultId: String): ApiResult<TwoFactorStatus> =
+        get("/vaults/${vaultPathSegment(vaultId)}/2fa/status")
     suspend fun enable2FA(vaultId: String, req: Enable2FARequest): ApiResult<Enable2FAResponse> =
-        post("/vaults/$vaultId/2fa/enable", req)
-    suspend fun verify2FA(vaultId: String, req: Verify2FARequest): ApiResult<Unit> =
-        post("/vaults/$vaultId/2fa/verify", req)
+        post("/vaults/${vaultPathSegment(vaultId)}/2fa/enable", req)
+    /** #226: `req.trustDevice` = true asks server to issue a 30-day device trust token. */
+    suspend fun verify2FA(vaultId: String, req: Verify2FARequest): ApiResult<Verify2FAResponse> =
+        post("/vaults/${vaultPathSegment(vaultId)}/2fa/verify", req)
     suspend fun disable2FA(vaultId: String): ApiResult<Unit> =
-        post("/vaults/$vaultId/2fa/disable", Unit)
+        post("/vaults/${vaultPathSegment(vaultId)}/2fa/disable", Unit)
     suspend fun challenge2FA(vaultId: String): ApiResult<TwoFactorStatus> =
-        post("/vaults/$vaultId/2fa/challenge", Unit)
+        post("/vaults/${vaultPathSegment(vaultId)}/2fa/challenge", Unit)
+    /** #226: Call after verify2FA with trustDevice=true to request a device trust token. */
+    suspend fun trustDevice(vaultId: String): ApiResult<TrustDeviceResponse> =
+        post("/vaults/${vaultPathSegment(vaultId)}/2fa/trust-device", TrustDeviceRequest())
+    /** #224: Generates 8 fresh one-time backup codes (invalidates prior set). */
+    suspend fun generateBackupCodes(vaultId: String): ApiResult<BackupCodesResponse> =
+        post("/vaults/${vaultPathSegment(vaultId)}/2fa/backup-codes/generate", Unit)
+    /** #224: Returns whether backup codes exist + count, never the code values. */
+    suspend fun getBackupCodesStatus(vaultId: String): ApiResult<BackupCodesStatus> =
+        get("/vaults/${vaultPathSegment(vaultId)}/2fa/backup-codes/status")
+    /** #225: Atomically initiates a method switch; old method stays active until new one is verified. */
+    suspend fun switch2FAMethod(vaultId: String, req: Switch2FARequest): ApiResult<Enable2FAResponse> =
+        post("/vaults/${vaultPathSegment(vaultId)}/2fa/switch", req)
 
     // Push
     suspend fun registerPushToken(token: String): ApiResult<Unit> =
         post("/notifications/register", PushRegistration(token = token))
     suspend fun unregisterPushToken(token: String): ApiResult<Unit> =
         delete("/notifications/register", PushRegistration(token = token))
+
+    // #231: Persist notification preferences server-side so they survive reinstall.
+    suspend fun updateNotificationPreferences(preferences: com.ethosprotocol.models.NotificationPreferences): ApiResult<Unit> =
+        post("/notifications/preferences", preferences)
 
     // Internals
     private suspend inline fun <reified T> get(path: String): ApiResult<T> {
@@ -177,75 +270,174 @@ class ApiClient(
             return if (cached != null) ApiResult.Success(Json.decodeFromString(cached.data), cachedAt = cached.timestamp)
             else ApiResult.NetworkUnavailable
         }
+        if (!circuitBreaker.allowRequest()) return ApiResult.Error("API temporarily unavailable", 503)
         return runCatching {
             val response = withRetry(retryPolicy, ::isRetryableNetworkError) {
-                client.get("$baseUrl$path") { bearerAuth() }
-            }
-            when (response.status.value) {
-                in 200..299 -> {
-                    val body: T = response.body()
-                    offlineCache.save(path, Json.encodeToString(kotlinx.serialization.serializer(), body))
-                    ApiResult.Success(body)
+                singleFlightGet(path) {
+                    val _apmStart = SystemClock.elapsedRealtime()
+                    val result = client.get("$baseUrl$path") {
+                        standardHeaders()
+                        bearerAuth()
+                    }.toApiResult(path)
+                    PerformanceMonitor.recordApiCall(
+                        path, "GET",
+                        (SystemClock.elapsedRealtime() - _apmStart).toDouble(),
+                        if (result is ApiResult.Success<*>) 200 else 0
+                    )
+                    result
                 }
-                // The token the server rejected is no longer valid — clear it locally so it
-                // isn't kept being sent, and so the UI correctly routes back to AuthScreen.
-                401 -> { tokenProvider.clear(); ApiResult.Error("Unauthorized", 401) }
-                404 -> ApiResult.Error("Not found", 404)
-                else -> ApiResult.Error("Server error ${response.status.value}", response.status.value)
             }
+            response
         }.getOrElse { e -> ApiErrorMapper.toApiResult(e) { if (BuildConfig.DEBUG) Log.w(TAG, "$path failed", it) } }
     }
 
     private suspend inline fun <reified B, reified T> post(
         path: String,
         body: B,
-        skipTokenRefresh: Boolean = false
+        skipTokenRefresh: Boolean = false,
+        idempotencyKey: String? = null
     ): ApiResult<T> {
         if (!skipTokenRefresh) ensureFreshToken()
         if (!networkMonitor.isConnected) return ApiResult.NetworkUnavailable
+        if (!circuitBreaker.allowRequest()) return ApiResult.Error("API temporarily unavailable", 503)
         return runCatching {
-            val response = client.post("$baseUrl$path") {
+            val _apmStart = SystemClock.elapsedRealtime()
+            // Serialize once so the exact bytes that are signed are the bytes that are sent.
+            val bodyBytes = Json.encodeToString(
+                kotlinx.serialization.serializer(),
+                body
+            ).toByteArray(Charsets.UTF_8)
+            var response = client.post("$baseUrl$path") {
+                standardHeaders()
                 bearerAuth()
-                antiReplayHeaders()
+                antiReplayHeaders(HttpMethod.Post, path, bodyBytes, idempotencyKey)
                 contentType(ContentType.Application.Json)
-                setBody(body)
+                setBody(bodyBytes)
             }
-            when (response.status.value) {
+            ApiCompressionMetrics.record(response)
+            // #609: documented recovery for `replay_detected` (docs/api-error-codes.md) —
+            // regenerate X-Nonce/X-Timestamp and retry the mutation exactly once. The
+            // idempotency key is intentionally kept stable across the retry.
+            if (response.isReplayDetected()) {
+                response = client.post("$baseUrl$path") {
+                    standardHeaders()
+                    bearerAuth()
+                    antiReplayHeaders(HttpMethod.Post, path, bodyBytes, idempotencyKey)
+                    contentType(ContentType.Application.Json)
+                    setBody(bodyBytes)
+                }
+                ApiCompressionMetrics.record(response)
+            }
+            val result = when (response.status.value) {
                 in 200..299 -> ApiResult.Success(if (T::class == Unit::class) Unit as T else response.body())
-                401 -> { tokenProvider.clear(); ApiResult.Error("Unauthorized", 401) }
+                // #211: a 401 can carry a human-readable reason in its body (e.g. an expired
+                // recovery token/proof on completeRecovery) — surface it instead of the
+                // generic "Unauthorized" so the caller isn't left with a dead-end message.
+                401 -> { tokenProvider.clear(); ApiResult.Error(response.unauthorizedMessage(), 401) }
+                429 -> ApiResult.Error(response.retryAfterMessage(), 429)
                 else -> ApiResult.Error("Server error ${response.status.value}", response.status.value)
             }
-        }.getOrElse { e -> ApiErrorMapper.toApiResult(e) { if (BuildConfig.DEBUG) Log.w(TAG, "$path failed", it) } }
+            PerformanceMonitor.recordApiCall(
+                path, "POST",
+                (SystemClock.elapsedRealtime() - _apmStart).toDouble(),
+                response.status.value
+            )
+            result
+        }.getOrElse { e ->
+            circuitBreaker.recordFailure()
+            ApiErrorMapper.toApiResult(e) { if (BuildConfig.DEBUG) Log.w(TAG, "$path failed", it) }
+        }
     }
 
     private suspend inline fun <reified B, reified T> delete(path: String, body: B): ApiResult<T> {
         ensureFreshToken()
         if (!networkMonitor.isConnected) return ApiResult.NetworkUnavailable
+        if (!circuitBreaker.allowRequest()) return ApiResult.Error("API temporarily unavailable", 503)
         return runCatching {
-            val response = client.delete("$baseUrl$path") {
+            val _apmStart = SystemClock.elapsedRealtime()
+            val bodyBytes = Json.encodeToString(
+                kotlinx.serialization.serializer(),
+                body
+            ).toByteArray(Charsets.UTF_8)
+            var response = client.delete("$baseUrl$path") {
+                standardHeaders()
                 bearerAuth()
-                antiReplayHeaders()
+                antiReplayHeaders(HttpMethod.Delete, path, bodyBytes)
                 contentType(ContentType.Application.Json)
-                setBody(body)
+                setBody(bodyBytes)
+            }
+            ApiCompressionMetrics.record(response)
+            // #609: documented recovery for `replay_detected` (docs/api-error-codes.md) —
+            // regenerate X-Nonce/X-Timestamp and retry the mutation exactly once.
+            if (response.isReplayDetected()) {
+                response = client.delete("$baseUrl$path") {
+                    standardHeaders()
+                    bearerAuth()
+                    antiReplayHeaders(HttpMethod.Delete, path, bodyBytes)
+                    contentType(ContentType.Application.Json)
+                    setBody(bodyBytes)
+                }
+                ApiCompressionMetrics.record(response)
             }
             // Ktor does not throw on non-2xx responses by default, so the status must be
             // checked explicitly here (as get()/post() already do) — otherwise a failed
             // deletion (401/500/etc.) is silently reported back to callers as success.
-            when (response.status.value) {
+            val result = when (response.status.value) {
                 in 200..299 -> ApiResult.Success(if (T::class == Unit::class) Unit as T else response.body())
-                401 -> { tokenProvider.clear(); ApiResult.Error("Unauthorized", 401) }
+                // #211: a 401 can carry a human-readable reason in its body (e.g. an expired
+                // recovery token/proof on completeRecovery) — surface it instead of the
+                // generic "Unauthorized" so the caller isn't left with a dead-end message.
+                401 -> { tokenProvider.clear(); ApiResult.Error(response.unauthorizedMessage(), 401) }
+                429 -> ApiResult.Error(response.retryAfterMessage(), 429)
                 else -> ApiResult.Error("Server error ${response.status.value}", response.status.value)
             }
-        }.getOrElse { e -> ApiErrorMapper.toApiResult(e) { if (BuildConfig.DEBUG) Log.w(TAG, "$path failed", it) } }
+            PerformanceMonitor.recordApiCall(
+                path, "DELETE",
+                (SystemClock.elapsedRealtime() - _apmStart).toDouble(),
+                response.status.value
+            )
+            result
+        }.getOrElse { e ->
+            circuitBreaker.recordFailure()
+            ApiErrorMapper.toApiResult(e) { if (BuildConfig.DEBUG) Log.w(TAG, "$path failed", it) }
+        }
     }
+
+    // Guards ensureFreshToken()'s refresh so concurrent callers near token expiry
+    // (e.g. VaultListScreen firing several parallel loads on resume) share a single
+    // /auth/refresh call instead of each racing their own — see refreshMutex/inFlightRefresh
+    // below.
+    private val refreshMutex = Mutex()
+    private var inFlightRefresh: CompletableDeferred<Unit>? = null
 
     // Best-effort: refreshes the stored token when it's near its expiry so the request
     // about to be made uses a live token instead of one about to be rejected with a 401.
     // A refresh failure just falls through and lets the actual request surface the error.
+    //
+    // Single-flight: if a refresh is already in progress, concurrent callers await that
+    // same result instead of each independently calling refreshToken() — otherwise N
+    // concurrent requests in the expiry window would fire N simultaneous refreshes, and
+    // whichever response lands last (not necessarily the most recent) wins.
     private suspend fun ensureFreshToken() {
         if (tokenProvider.token == null || !tokenProvider.isNearExpiry()) return
-        val result = refreshToken()
-        if (result is ApiResult.Success) tokenProvider.setSession(result.data)
+
+        val (deferred, isLeader) = refreshMutex.withLock {
+            inFlightRefresh?.let { it to false }
+                ?: CompletableDeferred<Unit>().also { inFlightRefresh = it }.let { it to true }
+        }
+
+        if (!isLeader) {
+            deferred.await()
+            return
+        }
+
+        try {
+            val result = refreshToken()
+            if (result is ApiResult.Success) tokenProvider.setSession(result.data)
+        } finally {
+            refreshMutex.withLock { inFlightRefresh = null }
+            deferred.complete(Unit)
+        }
     }
 
     // GET is the only idempotent verb this client issues — retrying POST/DELETE
@@ -254,11 +446,108 @@ class ApiClient(
     // HttpRequestTimeoutException is checked explicitly because it subclasses
     // CancellationException (so HttpTimeout can cooperate with coroutine
     // cancellation) rather than IOException.
+    // #211: reads the `{"error": "<message>"}` body a 401 response may carry, falling back to
+    // "Unauthorized" when there's no body (the normal case for a rejected session token).
+    private suspend fun HttpResponse.unauthorizedMessage(): String =
+        runCatching { Json.decodeFromString<Map<String, String>>(bodyAsText())["error"] }
+            .getOrNull() ?: "Unauthorized"
+
+    private fun HttpResponse.retryAfterMessage(): String {
+        val retryAfter = headers[HttpHeaders.RetryAfter]
+        return if (retryAfter.isNullOrBlank()) "Rate limited. Please retry later."
+            else "Rate limited. Retry after $retryAfter seconds."
+    }
+
+    // #609: detects the documented `{"error": "replay_detected"}` body on HTTP 400/403
+    // (see docs/api-error-codes.md). Used by post()/delete() to regenerate the anti-replay
+    // headers and retry a mutating request once. GETs are idempotent and never retried here.
+    private suspend fun HttpResponse.isReplayDetected(): Boolean {
+        if (status.value != 400 && status.value != 403) return false
+        return runCatching {
+            Json.decodeFromString<Map<String, String>>(bodyAsText())["error"] == "replay_detected"
+        }.getOrDefault(false)
+    }
+
     private fun isRetryableNetworkError(e: Throwable): Boolean =
         e is HttpRequestTimeoutException || e is IOException
 
     private fun HttpRequestBuilder.bearerAuth() {
         tokenProvider.token?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+    }
+
+    private fun HttpRequestBuilder.standardHeaders() {
+        header(HttpHeaders.UserAgent, USER_AGENT)
+        header("X-API-Version", API_VERSION)
+    }
+
+    private suspend inline fun <reified T> HttpResponse.toApiResult(path: String): ApiResult<T> {
+        ApiCompressionMetrics.record(this)
+        return when (status.value) {
+            in 200..299 -> {
+                val body: T = body()
+                offlineCache.save(path, Json.encodeToString(kotlinx.serialization.serializer(), body))
+                ApiResult.Success(body)
+            }
+            401 -> { tokenProvider.clear(); ApiResult.Error(unauthorizedMessage(), 401) }
+            404 -> ApiResult.Error("Not found", 404)
+            else -> ApiResult.Error("Server error ${status.value}", status.value)
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun <T> singleFlightGet(
+        path: String,
+        block: suspend () -> ApiResult<T>
+    ): ApiResult<T> {
+        val key = "GET:$path"
+        while (true) {
+            val (deferred, isLeader) = requestDedupMutex.withLock {
+                inFlightGetRequests[key]?.let { it to false } ?: run {
+                    val created = CompletableDeferred<ApiResult<Any?>?>()
+                    inFlightGetRequests[key] = created
+                    created to true
+                }
+            }
+            if (!isLeader) {
+                val shared = deferred.await()
+                if (shared != null) return shared as ApiResult<T>
+                // Leader was cancelled before completing; loop to elect a new leader.
+                continue
+            }
+
+            try {
+                val result = block()
+                deferred.complete(result as ApiResult<Any?>)
+                return result
+            } catch (e: CancellationException) {
+                // #600: the leader's coroutine was cancelled (e.g. its screen was dismissed).
+                // That cancellation belongs to the leader alone — completing the shared
+                // deferred exceptionally would hand every follower a CancellationException
+                // for a request it never cancelled, while leaving it uncompleted would hang
+                // followers forever. Drop the in-flight entry and complete with null so
+                // followers wake up and elect a fresh leader instead.
+                withContext(NonCancellable) {
+                    requestDedupMutex.withLock {
+                        if (inFlightGetRequests[key] === deferred) {
+                            inFlightGetRequests.remove(key)
+                        }
+                    }
+                    deferred.complete(null)
+                }
+                throw e
+            } catch (e: Throwable) {
+                deferred.completeExceptionally(e)
+                throw e
+            } finally {
+                withContext(NonCancellable) {
+                    requestDedupMutex.withLock {
+                        if (inFlightGetRequests[key] === deferred) {
+                            inFlightGetRequests.remove(key)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Anti-replay headers (task #121, see shared/api-contract.md).
@@ -273,12 +562,150 @@ class ApiClient(
     //               where |server_time − timestamp| > 300 s (5-minute window),
     //               limiting the replay window to that duration even if the
     //               nonce store is unavailable.
-    private fun HttpRequestBuilder.antiReplayHeaders() {
+    // idempotencyKey : optional, client-generated identifier that stays the same across
+    //                  retries of the same logical action (e.g. a queued check-in resubmitted
+    //                  by PendingActionSyncWorker after a crash). Unlike X-Nonce, this is
+    //                  intentionally NOT regenerated per attempt, so the server can recognize
+    //                  a resubmission as a duplicate of a specific prior attempt rather than a
+    //                  brand-new request.
+    private fun HttpRequestBuilder.antiReplayHeaders(
+        method: HttpMethod,
+        path: String,
+        bodyBytes: ByteArray?,
+        idempotencyKey: String? = null
+    ) {
         val nonce = ByteArray(32).also { SecureRandom().nextBytes(it) }
             .joinToString("") { "%02x".format(it) }
         val timestamp = System.currentTimeMillis() / 1_000L
         header("X-Nonce", nonce)
         header("X-Timestamp", timestamp.toString())
+        requestSignature(method, path, bodyBytes, nonce, timestamp, idempotencyKey)
+            ?.let { header("X-Request-Signature", it) }
+        if (idempotencyKey != null) header("X-Idempotency-Key", idempotencyKey)
+    }
+
+    // #607: The HMAC key must NOT be the bearer token. The bearer token already travels on
+    // every request, so a network observer that captures it could forge a valid MAC — the
+    // signature would add no secrecy. Instead we derive a distinct signing key from the
+    // server-issued session secret (TokenProvider.signingSecret), which is never sent on the
+    // wire. If the server has not issued a signing secret, we omit the header entirely
+    // (issue #56) rather than fall back to the bearer token.
+    //
+    // The canonical string binds the signature to the specific request so a captured
+    // signature cannot be replayed against another endpoint or with a different payload:
+    //   METHOD \n PATH \n SHA-256(body) \n nonce \n timestamp \n idempotencyKey
+    private fun requestSignature(
+        method: HttpMethod,
+        path: String,
+        bodyBytes: ByteArray?,
+        nonce: String,
+        timestamp: Long,
+        idempotencyKey: String?
+    ): String? {
+        val signingSecret = tokenProvider.signingSecret ?: return null
+        val bodyHash = sha256Hex(bodyBytes ?: ByteArray(0))
+        val canonical = listOf(
+            method.value,
+            path,
+            bodyHash,
+            nonce,
+            timestamp.toString(),
+            idempotencyKey.orEmpty()
+        ).joinToString("\n")
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(signingSecret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return Base64.encodeToString(mac.doFinal(canonical.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+}
+
+object HpkpTelemetry {
+    private val _pinHeadersSeen = AtomicLong(0)
+    private val _reportOnlyHeadersSeen = AtomicLong(0)
+
+    val pinHeadersSeen: Long get() = _pinHeadersSeen.get()
+    val reportOnlyHeadersSeen: Long get() = _reportOnlyHeadersSeen.get()
+
+    fun record(response: HttpResponse) {
+        if (response.headers["Public-Key-Pins"] != null) _pinHeadersSeen.incrementAndGet()
+        if (response.headers["Public-Key-Pins-Report-Only"] != null) _reportOnlyHeadersSeen.incrementAndGet()
+    }
+}
+
+object ApiCompressionMetrics {
+    private val _compressedResponses = AtomicLong(0)
+    private val _uncompressedResponses = AtomicLong(0)
+    private val _compressedBytes = AtomicLong(0)
+
+    val compressedResponses: Long get() = _compressedResponses.get()
+    val uncompressedResponses: Long get() = _uncompressedResponses.get()
+    val compressedBytes: Long get() = _compressedBytes.get()
+
+    fun record(response: HttpResponse) {
+        val encoding = response.headers[HttpHeaders.ContentEncoding]
+        if (encoding != null && !encoding.equals("identity", ignoreCase = true)) {
+            _compressedResponses.incrementAndGet()
+            response.headers[HttpHeaders.ContentLength]?.toLongOrNull()?.let { _compressedBytes.addAndGet(it) }
+        } else {
+            _uncompressedResponses.incrementAndGet()
+        }
+    }
+
+    fun reset() {
+        _compressedResponses.set(0)
+        _uncompressedResponses.set(0)
+        _compressedBytes.set(0)
+    }
+}
+
+data class ApiTimeoutConfig(
+    val requestTimeoutMillis: Long,
+    val connectTimeoutMillis: Long,
+    val socketTimeoutMillis: Long
+) {
+    companion object {
+        fun fromEnvironment() = ApiTimeoutConfig(
+            requestTimeoutMillis = System.getProperty("ethos.api.requestTimeoutMillis")?.toLongOrNull() ?: 30_000,
+            connectTimeoutMillis = System.getProperty("ethos.api.connectTimeoutMillis")?.toLongOrNull() ?: 15_000,
+            socketTimeoutMillis = System.getProperty("ethos.api.socketTimeoutMillis")?.toLongOrNull() ?: 30_000
+        )
+    }
+}
+
+class ApiCircuitBreaker(
+    private val failureThreshold: Int = 5,
+    private val openMillis: Long = 30_000
+) {
+    private val failures = AtomicLong(0)
+    private val openedUntil = AtomicLong(0)
+
+    fun allowRequest(now: Long = System.currentTimeMillis()): Boolean = now >= openedUntil.get()
+
+    fun recordSuccess() {
+        failures.set(0)
+        openedUntil.set(0)
+    }
+
+    fun recordFailure(now: Long = System.currentTimeMillis()) {
+        val count = failures.incrementAndGet()
+        if (count >= failureThreshold) openedUntil.set(now + openMillis)
+    }
+}
+
+object ApiResponseDecompressionMetrics {
+    private val _decompressedResponses = AtomicLong(0)
+
+    val decompressedResponses: Long get() = _decompressedResponses.get()
+
+    fun record(response: HttpResponse) {
+        val encoding = response.headers[HttpHeaders.ContentEncoding]
+        if (encoding != null && !encoding.equals("identity", ignoreCase = true)) {
+            _decompressedResponses.incrementAndGet()
+        }
     }
 }
 

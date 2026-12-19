@@ -168,3 +168,195 @@ final class OfflineCacheSignOutTests: XCTestCase {
         XCTAssertNil(OfflineCache.shared.load(for: key))
     }
 }
+
+// MARK: - Issue #783: Account switching must not leak the previous account's offline cache
+
+@MainActor
+final class OfflineCacheAccountSwitchTests: XCTestCase {
+    func test_switchTo_offline_doesNotReturnPreviousAccountsCachedVaults() {
+        // Build a roster of two accounts through the public API: each is saved from the active slot.
+        _ = KeychainService.shared.saveToken("previous-token", expiresAt: nil)
+        guard let previous = AccountManager.shared.saveCurrentSessionAsAccount(label: "Previous") else {
+            return XCTFail("could not save previous account")
+        }
+        _ = KeychainService.shared.saveToken("target-token", expiresAt: nil)
+        guard let target = AccountManager.shared.saveCurrentSessionAsAccount(label: "Target") else {
+            return XCTFail("could not save target account")
+        }
+        defer {
+            AccountManager.shared.removeAccount(previous.id)
+            AccountManager.shared.removeAccount(target.id)
+        }
+
+        // Active account is now `target`. Switch to `previous`, then seed the cache as that account.
+        XCTAssertTrue(AccountManager.shared.switchTo(previous.id))
+        let vaultsURL = "https://example.invalid/vaults-\(UUID())"
+        OfflineCache.shared.save(Data(#"[{"id":"previous-account-vault"}]"#.utf8), for: vaultsURL)
+        XCTAssertNotNil(OfflineCache.shared.load(for: vaultsURL), "precondition: cache seeded")
+
+        // Switch to the other account while "offline" (no network involved in switchTo).
+        XCTAssertTrue(AccountManager.shared.switchTo(target.id))
+
+        XCTAssertNil(OfflineCache.shared.load(for: vaultsURL),
+                     "switching accounts must not serve the previous account's cached vaults while offline")
+    }
+}
+
+// MARK: - Issue #616: Cache Write Failure Tests
+
+final class OfflineCacheWriteFailureTests: XCTestCase {
+
+    override func setUp() {
+        super.setUp()
+        OfflineCache.shared.clearAll()
+    }
+
+    override func tearDown() {
+        OfflineCache.shared.clearAll()
+        super.tearDown()
+    }
+
+    func test_successfulSave_writesPayloadAndTimestampConsistently() {
+        let key = "consistent-\(UUID())"
+        let payload = Data("payload".utf8)
+        let before = Date()
+
+        OfflineCache.shared.save(payload, for: key)
+
+        XCTAssertEqual(OfflineCache.shared.load(for: key), payload)
+        let cachedAt = OfflineCache.shared.cachedAt(for: key)
+        XCTAssertNotNil(cachedAt)
+        XCTAssertGreaterThanOrEqual(cachedAt ?? .distantPast, before.addingTimeInterval(-1))
+        XCTAssertLessThanOrEqual(cachedAt ?? .distantFuture, Date().addingTimeInterval(1))
+    }
+
+    func test_failedPayloadWrite_doesNotUpdateTimestamp() {
+        let key = "write-failure-\(UUID())"
+        let original = Data("original".utf8)
+        OfflineCache.shared.save(original, for: key)
+
+        // Backdate the entry so a timestamp update would be observable.
+        let oldDate = Date().addingTimeInterval(-10_000)
+        setCachedAt(oldDate, for: key)
+        let ageBefore = OfflineCache.shared.age(for: key)
+        XCTAssertNotNil(ageBefore)
+
+        // Make the payload path unwritable by placing a directory where the data file belongs.
+        let dataFile = dataFileURL(for: key)
+        try? FileManager.default.removeItem(at: dataFile)
+        do {
+            try FileManager.default.createDirectory(at: dataFile, withIntermediateDirectories: true)
+        } catch {
+            XCTFail("Failed to set up unwritable payload path: \(error)")
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: dataFile) }
+
+        OfflineCache.shared.save(Data("replacement".utf8), for: key)
+
+        // The failed write must not advance the timestamp past the previous successful save.
+        let cachedAtAfter = OfflineCache.shared.cachedAt(for: key)
+        XCTAssertNotNil(cachedAtAfter)
+        XCTAssertEqual(cachedAtAfter?.timeIntervalSince1970 ?? .nan,
+                       oldDate.timeIntervalSince1970,
+                       accuracy: 0.001,
+                       "Timestamp must not be updated when the payload write fails")
+        let ageAfter = OfflineCache.shared.age(for: key)
+        XCTAssertNotNil(ageAfter)
+        XCTAssertGreaterThanOrEqual(ageAfter ?? 0, (ageBefore ?? 0) - 1,
+                                    "Age must still reflect the previous successful save")
+    }
+
+    private func dataFileURL(for key: String) -> URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("EthosProtocolOfflineCache", isDirectory: true)
+        return dir.appendingPathComponent(key.sha256Hex)
+    }
+
+    private func setCachedAt(_ date: Date, for key: String) {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("EthosProtocolOfflineCache", isDirectory: true)
+        let metaFile = dir.appendingPathComponent(key.sha256Hex + ".meta")
+        try? date.timeIntervalSince1970.description.data(using: .utf8)?.write(to: metaFile)
+    }
+}
+
+// MARK: - Issue #244: Concurrent Read/Write Tests
+
+final class OfflineCacheConcurrencyTests: XCTestCase {
+
+    override func setUp() {
+        super.setUp()
+        OfflineCache.shared.clearAll()
+    }
+
+    override func tearDown() {
+        OfflineCache.shared.clearAll()
+        super.tearDown()
+    }
+
+    func test_concurrentReadWrite_doesNotCorruptCache() {
+        let iterations = 50
+        let writeExpectation = expectation(description: "writer done")
+        let readExpectation = expectation(description: "reader done")
+        var writeError: Error?
+        var readError: Error?
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                for i in 0..<iterations {
+                    let data = Data("{\"i\":\(i)}".utf8)
+                    OfflineCache.shared.save(data, for: "concurrent-key")
+                }
+            } catch {
+                writeError = error
+            }
+            writeExpectation.fulfill()
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                for _ in 0..<iterations {
+                    _ = OfflineCache.shared.load(for: "concurrent-key")
+                }
+            } catch {
+                readError = error
+            }
+            readExpectation.fulfill()
+        }
+
+        wait(for: [writeExpectation, readExpectation], timeout: 10)
+        XCTAssertNil(writeError, "Writer should not throw")
+        XCTAssertNil(readError, "Reader should not throw")
+        // Final state must be readable — not a torn write
+        let result = OfflineCache.shared.load(for: "concurrent-key")
+        XCTAssertNotNil(result, "Cache should have a valid entry after concurrent access")
+    }
+
+    func test_twoInstancesConcurrently_trackDifferentKeys() {
+        // Simulates two widget instances writing their own vault data simultaneously
+        let exp1 = expectation(description: "vault-1 done")
+        let exp2 = expectation(description: "vault-2 done")
+
+        DispatchQueue.global().async {
+            for _ in 0..<20 {
+                OfflineCache.shared.save(Data("{\"vault\":\"v1\"}".utf8), for: "widget-vault-1")
+            }
+            exp1.fulfill()
+        }
+        DispatchQueue.global().async {
+            for _ in 0..<20 {
+                OfflineCache.shared.save(Data("{\"vault\":\"v2\"}".utf8), for: "widget-vault-2")
+            }
+            exp2.fulfill()
+        }
+
+        wait(for: [exp1, exp2], timeout: 10)
+        let d1 = OfflineCache.shared.load(for: "widget-vault-1")
+        let d2 = OfflineCache.shared.load(for: "widget-vault-2")
+        XCTAssertNotNil(d1, "vault-1 entry should exist")
+        XCTAssertNotNil(d2, "vault-2 entry should exist")
+        // Keys must not bleed into each other
+        XCTAssertNotEqual(d1, d2)
+    }
+}

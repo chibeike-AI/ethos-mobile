@@ -11,7 +11,33 @@
         android:label="Ethos-Protocol"
         android:theme="@style/Theme.EthosProtocol"
         android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/backup_rules"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true">
+
+        <!-- Sentry crash reporting (#425). The DSN is injected at build time via the
+             SENTRY_DSN manifest placeholder; when empty, Sentry stays disabled. -->
+        <meta-data
+            android:name="io.sentry.dsn"
+            android:value="${SENTRY_DSN}" />
+        <meta-data
+            android:name="io.sentry.environment"
+            android:value="${SENTRY_ENVIRONMENT}" />
+        <meta-data
+            android:name="io.sentry.release"
+            android:value="${applicationId}@${versionName}+${versionCode}" />
+        <meta-data
+            android:name="io.sentry.auto-init"
+            android:value="true" />
+
+        <!-- Sentry PII controls (#640). Default PII (user identifiers, IP addresses,
+             request data) must never be attached to events. Scrubbing of query strings,
+             Authorization headers, and request bodies is applied in the beforeSend hook
+             installed by EthosProtocolApplication. -->
+        <meta-data
+            android:name="io.sentry.send-default-pii"
+            android:value="false" />
 
         <!-- EthosProtocolApplication implements Configuration.Provider to install the Hilt
              WorkerFactory (on-demand WorkManager initialization), so the default
@@ -34,6 +60,7 @@
             android:name=".ui.MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
+            android:theme="@style/Theme.EthosProtocol.Splash"
             android:windowSoftInputMode="adjustResize">
 
             <!-- Launcher -->
@@ -42,7 +69,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Deep link: https://ethos-protocol.app/accept?vault_id=... (#838) -->
+            <!-- Deep link: https://ethos-protocol.app/accept?vault_id=... (#647) -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -50,10 +77,10 @@
                 <data
                     android:scheme="https"
                     android:host="ethos-protocol.app"
-                    android:pathPrefix="/accept" />
+                    android:path="/accept" />
             </intent-filter>
 
-            <!-- Deep link: ethosprotocol://vault/{vault_id}/{action} (#964) -->
+            <!-- Deep link: ethosprotocol://vault/{vault_id}/{action} (#795) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -62,6 +89,10 @@
                     android:scheme="ethosprotocol"
                     android:host="vault" />
             </intent-filter>
+
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
 
         </activity>
 
@@ -73,7 +104,7 @@
             </intent-filter>
         </service>
 
-        <!-- Vault status home screen widget (#840) -->
+        <!-- Vault status home screen widget (#796) -->
         <receiver
             android:name=".widget.VaultStatusWidget"
             android:exported="true"
@@ -85,6 +116,17 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/vault_widget_info" />
         </receiver>
+
+        <!-- Widget configuration activity (#431). Launched by the launcher when the user
+             adds a Vault Status widget; android:configure in vault_widget_info.xml points here. -->
+        <activity
+            android:name=".widget.VaultWidgetConfigActivity"
+            android:exported="true"
+            android:theme="@style/Theme.EthosProtocol">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
 
         <!-- Passkey / Digital Asset Links -->
         <meta-data

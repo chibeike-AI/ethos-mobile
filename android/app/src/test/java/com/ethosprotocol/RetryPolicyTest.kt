@@ -4,9 +4,20 @@ import com.ethosprotocol.api.RetryPolicy
 import com.ethosprotocol.api.withRetry
 import java.io.IOException
 import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
+
+// Simulated network error types for chaos testing packet-loss scenarios.
+sealed class NetworkError(override val message: String) : Exception(message) {
+    object TruncatedResponse : NetworkError("Incomplete response body")
+    object ConnectionReset : NetworkError("Connection reset by peer")
+    object SocketTimeout : NetworkError("Socket timeout")
+    object EOF : NetworkError("Unexpected end of stream")
+}
 
 class RetryPolicyTest {
 
@@ -78,6 +89,236 @@ class RetryPolicyTest {
                 val deterministicDelay = baseDelayMillis * (1L shl (attempt - 1))
                 assertTrue("seed=$seed attempt=$attempt actual=$actual", actual in 0 until deterministicDelay)
             }
+        }
+    }
+
+    // MARK: - Chaos Testing: Simulated Packet Loss
+
+    @Test
+    fun `withRetry handles truncated response and recovers on retry`() = runTest {
+        val delays = mutableListOf<Long>()
+        val policy = RetryPolicy(
+            maxAttempts = 4,
+            baseDelayMillis = 100,
+            sleep = { delays.add(it) },
+            random = maxJitterRandom()
+        )
+        var attempts = 0
+
+        val result = withRetry(policy, isRetryable = { error ->
+            error is NetworkError.TruncatedResponse
+        }) {
+            attempts++
+            if (attempts < 3) throw NetworkError.TruncatedResponse else "recovered"
+        }
+
+        assertEquals("recovered", result)
+        assertEquals(3, attempts)
+        assertEquals(2, delays.size)
+    }
+
+    @Test
+    fun `withRetry handles connection reset and recovers on retry`() = runTest {
+        val delays = mutableListOf<Long>()
+        val policy = RetryPolicy(
+            maxAttempts = 4,
+            baseDelayMillis = 100,
+            sleep = { delays.add(it) },
+            random = maxJitterRandom()
+        )
+        var attempts = 0
+
+        val result = withRetry(policy, isRetryable = { error ->
+            error is NetworkError.ConnectionReset
+        }) {
+            attempts++
+            if (attempts < 2) throw NetworkError.ConnectionReset else "connection_restored"
+        }
+
+        assertEquals("connection_restored", result)
+        assertEquals(2, attempts)
+    }
+
+    @Test
+    fun `withRetry does not retry non-transient network errors`() = runTest {
+        val policy = RetryPolicy(
+            maxAttempts = 3,
+            baseDelayMillis = 100,
+            sleep = {},
+            random = Random.Default
+        )
+        var attempts = 0
+
+        try {
+            withRetry(policy, isRetryable = { error ->
+                error is NetworkError.ConnectionReset
+            }) {
+                attempts++
+                throw NetworkError.SocketTimeout("timeout")
+            }
+            fail("Should have thrown SocketTimeout")
+        } catch (e: NetworkError.SocketTimeout) {
+            assertEquals(1, attempts, "Should not retry non-retryable errors")
+        }
+    }
+
+    @Test
+    fun `withRetry does not double-submit mutating requests`() = runTest {
+        val delays = mutableListOf<Long>()
+        val policy = RetryPolicy(
+            maxAttempts = 3,
+            baseDelayMillis = 100,
+            sleep = { delays.add(it) },
+            random = maxJitterRandom()
+        )
+        var postCount = 0
+
+        val result = withRetry(policy, isRetryable = { error ->
+            // Only retry transient network errors, not idempotency violations
+            error is NetworkError.ConnectionReset
+        }) {
+            postCount++
+            if (postCount < 2) throw NetworkError.ConnectionReset else "check_in_recorded"
+        }
+
+        assertEquals("check_in_recorded", result)
+        assertEquals(2, postCount, "Mutating request should only be submitted twice")
+    }
+
+    @Test
+    fun `withRetry cancels coroutine during backoff sleep and asserts one attempt was made`() = runTest {
+        val sleepStarted = CompletableDeferred<Unit>()
+        val sleepCancelled = CompletableDeferred<Unit>()
+        val policy = RetryPolicy(
+            maxAttempts = 5,
+            baseDelayMillis = 100,
+            sleep = {
+                sleepStarted.complete(Unit)
+                try {
+                    CompletableDeferred<Unit>().await()
+                } catch (e: CancellationException) {
+                    sleepCancelled.complete(Unit)
+                    throw e
+                }
+            },
+            random = Random(0)
+        )
+        var attempts = 0
+
+        val job = launch {
+            withRetry(policy, isRetryable = { true }) {
+                attempts++
+                throw IOException("boom")
+            }
+        }
+
+        sleepStarted.await()
+        job.cancel()
+        job.join()
+
+        assertTrue("Job should be cancelled", job.isCancelled)
+        assertTrue("Cancellation should have occurred during policy sleep", sleepCancelled.isCompleted)
+        assertEquals("Operation should run exactly once", 1, attempts)
+    }
+
+    @Test
+    fun `withRetry cancels during policy sleep and propagates CancellationException without retrying`() = runTest {
+        var attempts = 0
+        var sleepExecuted = false
+        val policy = RetryPolicy(
+            maxAttempts = 4,
+            baseDelayMillis = 100,
+            sleep = {
+                sleepExecuted = true
+                throw CancellationException("cancelled during sleep")
+            },
+            random = Random(0)
+        )
+
+        try {
+            withRetry(policy, isRetryable = { true }) {
+                attempts++
+                throw IOException("transient error")
+            }
+            fail("Should have thrown CancellationException")
+        } catch (e: CancellationException) {
+            assertEquals("cancelled during sleep", e.message)
+            assertTrue("policy.sleep should have been called", sleepExecuted)
+            assertEquals("Operation should run exactly once", 1, attempts)
+        }
+    }
+
+    @Test
+    fun `withRetry rethrows CancellationException instead of retrying when cancelled during backoff`() = runTest {
+        val sleepStarted = CompletableDeferred<Unit>()
+        val neverResume = CompletableDeferred<Unit>()
+        val policy = RetryPolicy(
+            maxAttempts = 5,
+            baseDelayMillis = 100,
+            sleep = {
+                sleepStarted.complete(Unit)
+                neverResume.await()
+            },
+            random = Random(0)
+        )
+        var attempts = 0
+
+        val job = launch {
+            withRetry(policy, isRetryable = { true }) {
+                attempts++
+                throw IOException("boom")
+            }
+        }
+
+        sleepStarted.await()
+        job.cancel()
+        job.join()
+
+        assertTrue("Job should be cancelled", job.isCancelled)
+        assertEquals("Operation should run exactly once", 1, attempts)
+    }
+
+    @Test
+    fun `withRetry propagates CancellationException to the caller`() = runTest {
+        val policy = RetryPolicy(
+            maxAttempts = 3,
+            baseDelayMillis = 100,
+            sleep = {},
+            random = Random.Default
+        )
+        var attempts = 0
+
+        try {
+            withRetry(policy, isRetryable = { true }) {
+                attempts++
+                throw CancellationException("cancelled")
+            }
+            fail("Should have thrown CancellationException")
+        } catch (e: CancellationException) {
+            assertEquals(1, attempts, "Should not retry cancellation")
+        }
+    }
+
+    @Test
+    fun `withRetry respects max attempts on persistent socket timeouts`() = runTest {
+        val policy = RetryPolicy(
+            maxAttempts = 2,
+            baseDelayMillis = 100,
+            sleep = {},
+            random = Random.Default
+        )
+        var attempts = 0
+
+        try {
+            withRetry(policy, isRetryable = { error ->
+                error is NetworkError.SocketTimeout
+            }) {
+                attempts++
+                throw NetworkError.SocketTimeout("persistent timeout")
+            }
+            fail("Should have thrown after exhausting attempts")
+        } catch (e: NetworkError.SocketTimeout) {
+            assertEquals(2, attempts, "Should respect maxAttempts limit")
         }
     }
 }

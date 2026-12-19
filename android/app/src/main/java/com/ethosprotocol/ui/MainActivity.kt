@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Key
@@ -20,23 +21,31 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.fragment.app.FragmentActivity
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.ethosprotocol.BuildConfig
 import com.ethosprotocol.services.BiometricHelper
+import com.ethosprotocol.services.PushTokenRegistrar
 import com.ethosprotocol.services.VaultDeepLink
 import com.ethosprotocol.services.VaultDeepLinkParser
 import com.ethosprotocol.ui.screens.AuthScreen
 import com.ethosprotocol.ui.screens.BeneficiaryAcceptanceScreen
 import com.ethosprotocol.ui.screens.DepositScreen
+import com.ethosprotocol.ui.screens.NotificationDebugScreen
 import com.ethosprotocol.ui.screens.VaultDeepLinkScreen
 import com.ethosprotocol.ui.screens.VaultListScreen
 import com.ethosprotocol.ui.screens.WithdrawScreen
 import com.ethosprotocol.ui.theme.EthosProtocolTheme
+import com.ethosprotocol.ui.theme.SystemUiAppearance
+import com.ethosprotocol.utils.StartupPerformance
 import dagger.hilt.android.AndroidEntryPoint
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class MainActivity : FragmentActivity() {
@@ -49,15 +58,29 @@ class MainActivity : FragmentActivity() {
 
     private var showPermissionRationale by mutableStateOf(false)
 
+    private val firstFrameRendered = AtomicBoolean(false)
+
     private val authVm: AuthViewModel by viewModels()
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* result handled gracefully — denial does not break the app */ }
 
+    @Inject lateinit var pushTokenRegistrar: PushTokenRegistrar
+
+    // #234: retry a push-token registration that failed even after
+    // PushTokenRegistrar's initial retries, rather than waiting indefinitely
+    // for Firebase to redeliver the token.
+    override fun onResume() {
+        super.onResume()
+        pushTokenRegistrar.retryPendingIfNeeded()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        splashScreen.setKeepOnScreenCondition { !firstFrameRendered.get() }
 
         // Only handle the launch intent on a fresh start (savedInstanceState == null).
         // On recreation (config change or process death), SavedStateHandle already holds
@@ -67,7 +90,14 @@ class MainActivity : FragmentActivity() {
         }
 
         setContent {
-            EthosProtocolTheme {
+            val darkTheme = isSystemInDarkTheme()
+            EthosProtocolTheme(darkTheme = darkTheme) {
+                SystemUiAppearance(darkTheme = darkTheme)
+                LaunchedEffect(Unit) {
+                    StartupPerformance.markFirstFrame(this@MainActivity)
+                    firstFrameRendered.set(true)
+                }
+
                 val beneficiaryAccept by deepLinkViewModel.pendingBeneficiaryAccept
                     .collectAsStateWithLifecycle()
                 val vaultDeepLink by deepLinkViewModel.pendingVaultDeepLink
@@ -116,11 +146,19 @@ class MainActivity : FragmentActivity() {
     }
 
     // Returns (vaultId, token) parsed from https://ethos-protocol.app/vaults/{id}/accept?token={token}.
-    // Both values are validated by the parser; null is returned if either is missing or invalid.
+    // Both values are validated before use; null is returned if either is missing or invalid.
     private fun extractBeneficiaryAccept(intent: Intent): Pair<String, String>? {
         val uri = intent.data ?: return null
-        val link = VaultDeepLinkParser.parseBeneficiaryAccept(uri) ?: return null
-        return link.vaultId to link.token
+        if (uri.scheme != "https" || uri.host != "ethos-protocol.app") return null
+        val segments = uri.pathSegments
+        // Expect /vaults/{vaultId}/accept
+        if (segments.size != 3 || segments[0] != "vaults" || segments[2] != "accept") return null
+        val vaultId = segments[1].takeIf { VaultDeepLinkParser.isValidVaultId(it) } ?: return null
+        // Token is required — a missing or invalid token means the link is malformed.
+        val token = uri.getQueryParameter("token")
+            ?.takeIf { VaultDeepLinkParser.isValidVaultId(it) } // same allowlist: alphanum, dash, underscore
+            ?: return null
+        return vaultId to token
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -212,7 +250,17 @@ private fun AppNavigation(
         NavHost(navController, startDestination = if (authState.isAuthenticated) "vaults" else "auth") {
             composable("auth") { AuthScreen(vm = authVm) }
             composable("vaults") {
-                VaultListScreen(onVaultClick = { /* navigate to detail */ })
+                VaultListScreen(
+                    onVaultClick = { /* navigate to detail */ },
+                    onDebugLogClick = if (BuildConfig.DEBUG) {
+                        { navController.navigate("debug/notifications") }
+                    } else null
+                )
+            }
+            if (BuildConfig.DEBUG) {
+                composable("debug/notifications") {
+                    NotificationDebugScreen(onBack = { navController.popBackStack() })
+                }
             }
             composable("accept/{vaultId}/{token}") { backStack ->
                 val vaultId = backStack.arguments?.getString("vaultId") ?: return@composable
