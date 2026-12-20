@@ -27,6 +27,7 @@ import com.ethosprotocol.models.Verify2FARequest
 import com.ethosprotocol.models.Verify2FAResponse
 import com.ethosprotocol.models.Switch2FARequest
 import com.ethosprotocol.models.BackupCodesResponse
+import com.ethosprotocol.services.DepositPayload
 import com.ethosprotocol.services.NotificationHelper
 import com.ethosprotocol.services.PasskeyException
 import com.ethosprotocol.services.PasskeyService
@@ -57,7 +58,10 @@ data class DepositUiState(
 
 @HiltViewModel
 class DepositViewModel @Inject constructor(
-    private val apiClient: ApiClient
+    private val apiClient: ApiClient,
+    private val pendingActionDao: PendingActionDao,
+    private val notificationHelper: NotificationHelper,
+    @ApplicationContext private val context: Context
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(DepositUiState())
@@ -77,10 +81,38 @@ class DepositViewModel @Inject constructor(
             return@launch
         }
         _state.update { it.copy(isLoading = true, error = null) }
-        when (val result = apiClient.deposit(vaultId, stroops)) {
+        // Generated once and reused for any queued retry so a resubmission after a
+        // process death is identifiable to the server as a duplicate of this attempt.
+        val idempotencyKey = java.util.UUID.randomUUID().toString()
+        when (val result = apiClient.deposit(vaultId, stroops, idempotencyKey)) {
             is ApiResult.Success -> _state.update { it.copy(isLoading = false, isSuccess = true) }
             is ApiResult.Error -> _state.update { it.copy(isLoading = false, error = result.message) }
-            ApiResult.NetworkUnavailable -> _state.update { it.copy(isLoading = false, error = "No network") }
+            ApiResult.NetworkUnavailable -> queueAction(
+                PendingAction(
+                    type = PendingActionType.DEPOSIT,
+                    vaultId = vaultId,
+                    payloadJson = Json.encodeToString(
+                        DepositPayload.serializer(),
+                        DepositPayload(vaultId = vaultId, amount = stroops)
+                    ),
+                    queuedAt = System.currentTimeMillis(),
+                    dedupeKey = null,
+                    idempotencyKey = idempotencyKey
+                )
+            )
+        }
+    }
+
+    private suspend fun queueAction(action: PendingAction) {
+        pendingActionDao.insert(action)
+        val queuedCount = pendingActionDao.count()
+        notificationHelper.showQueuedActions(queuedCount)
+        PendingActionSyncWorker.schedule(context)
+        _state.update {
+            it.copy(
+                isLoading = false,
+                error = "Offline — request queued and will retry automatically"
+            )
         }
     }
 

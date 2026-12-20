@@ -12,6 +12,7 @@ struct EthosProtocolApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        StartupTracing.markAppStart()
         BackgroundRefreshService.shared.registerBackgroundTask()
         CheckInSyncTask.shared.registerBackgroundTask()
         ICloudSyncService.shared.restoreFromICloud()

@@ -213,10 +213,10 @@ class ApiClient(
         post("/vaults", req, idempotencyKey = idempotencyKey)
     suspend fun checkIn(vaultId: String, idempotencyKey: String? = null): ApiResult<Unit> =
         post("/vaults/${vaultPathSegment(vaultId)}/checkin", Unit, idempotencyKey = idempotencyKey)
-    suspend fun deposit(vaultId: String, amount: Long): ApiResult<Vault> =
-        post("/vaults/${vaultPathSegment(vaultId)}/deposit", mapOf("amount" to amount))
-    suspend fun withdraw(vaultId: String, amount: Long): ApiResult<Vault> =
-        post("/vaults/${vaultPathSegment(vaultId)}/withdraw", mapOf("amount" to amount))
+    suspend fun deposit(vaultId: String, amount: Long, idempotencyKey: String? = null): ApiResult<Vault> =
+        post("/vaults/${vaultPathSegment(vaultId)}/deposit", mapOf("amount" to amount), idempotencyKey = idempotencyKey)
+    suspend fun withdraw(vaultId: String, amount: Long, idempotencyKey: String? = null): ApiResult<Vault> =
+        post("/vaults/${vaultPathSegment(vaultId)}/withdraw", mapOf("amount" to amount), idempotencyKey = idempotencyKey)
 
     // Beneficiary
     // token: the acceptance token parsed from the /accept deep-link URL
@@ -314,7 +314,7 @@ class ApiClient(
                 contentType(ContentType.Application.Json)
                 setBody(bodyBytes)
             }
-            ApiCompressionMetrics.record(response)
+            recordResponseMetrics(response)
             // #609: documented recovery for `replay_detected` (docs/api-error-codes.md) —
             // regenerate X-Nonce/X-Timestamp and retry the mutation exactly once. The
             // idempotency key is intentionally kept stable across the retry.
@@ -326,7 +326,7 @@ class ApiClient(
                     contentType(ContentType.Application.Json)
                     setBody(bodyBytes)
                 }
-                ApiCompressionMetrics.record(response)
+                recordResponseMetrics(response)
             }
             val result = when (response.status.value) {
                 in 200..299 -> ApiResult.Success(if (T::class == Unit::class) Unit as T else response.body())
@@ -366,7 +366,7 @@ class ApiClient(
                 contentType(ContentType.Application.Json)
                 setBody(bodyBytes)
             }
-            ApiCompressionMetrics.record(response)
+            recordResponseMetrics(response)
             // #609: documented recovery for `replay_detected` (docs/api-error-codes.md) —
             // regenerate X-Nonce/X-Timestamp and retry the mutation exactly once.
             if (response.isReplayDetected()) {
@@ -377,7 +377,7 @@ class ApiClient(
                     contentType(ContentType.Application.Json)
                     setBody(bodyBytes)
                 }
-                ApiCompressionMetrics.record(response)
+                recordResponseMetrics(response)
             }
             // Ktor does not throw on non-2xx responses by default, so the status must be
             // checked explicitly here (as get()/post() already do) — otherwise a failed
@@ -480,8 +480,14 @@ class ApiClient(
         header("X-API-Version", API_VERSION)
     }
 
+    private fun recordResponseMetrics(response: HttpResponse) {
+        HpkpTelemetry.record(response)
+        ApiCompressionMetrics.record(response)
+        ApiResponseDecompressionMetrics.record(response)
+    }
+
     private suspend inline fun <reified T> HttpResponse.toApiResult(path: String): ApiResult<T> {
-        ApiCompressionMetrics.record(this)
+        recordResponseMetrics(this)
         return when (status.value) {
             in 200..299 -> {
                 val body: T = body()

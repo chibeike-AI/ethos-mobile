@@ -1,7 +1,9 @@
 package com.ethosprotocol
 
 import com.ethosprotocol.api.ApiClient
+import com.ethosprotocol.api.ApiResponseDecompressionMetrics
 import com.ethosprotocol.api.ApiResult
+import com.ethosprotocol.api.HpkpTelemetry
 import com.ethosprotocol.api.NetworkMonitor
 import com.ethosprotocol.api.OfflineCache
 import com.ethosprotocol.api.TokenProvider
@@ -638,6 +640,63 @@ class ApiClientTest {
             "GET\n/vaults/other\n${sha256Hex("")}"
         )
         assertNotEquals(otherPath, vaultsSignature)
+    }
+
+    // #991: HPKP and response decompression metrics must be recorded on the response path.
+    @Test
+    fun `GET response headers increment HpkpTelemetry and ApiResponseDecompressionMetrics`() = runTest {
+        every { tokenProvider.token } returns "good-token"
+        every { tokenProvider.isNearExpiry() } returns false
+
+        val pinsBefore = HpkpTelemetry.pinHeadersSeen
+        val reportOnlyBefore = HpkpTelemetry.reportOnlyHeadersSeen
+        val decompressedBefore = ApiResponseDecompressionMetrics.decompressedResponses
+
+        val engine = MockEngine {
+            respond(
+                content = "[]",
+                status = HttpStatusCode.OK,
+                headers = headersOf(
+                    HttpHeaders.ContentType to listOf("application/json"),
+                    "Public-Key-Pins" to listOf("pin-sha256=\"abc\""),
+                    "Public-Key-Pins-Report-Only" to listOf("pin-sha256=\"def\""),
+                    HttpHeaders.ContentEncoding to listOf("gzip")
+                )
+            )
+        }
+        val apiClient = ApiClient(tokenProvider, networkMonitor, offlineCache, "https://test", engine)
+
+        apiClient.listVaults()
+
+        assertEquals(pinsBefore + 1, HpkpTelemetry.pinHeadersSeen)
+        assertEquals(reportOnlyBefore + 1, HpkpTelemetry.reportOnlyHeadersSeen)
+        assertEquals(decompressedBefore + 1, ApiResponseDecompressionMetrics.decompressedResponses)
+    }
+
+    @Test
+    fun `POST response headers increment HpkpTelemetry and ApiResponseDecompressionMetrics`() = runTest {
+        every { tokenProvider.token } returns "good-token"
+        every { tokenProvider.isNearExpiry() } returns false
+
+        val pinsBefore = HpkpTelemetry.pinHeadersSeen
+        val decompressedBefore = ApiResponseDecompressionMetrics.decompressedResponses
+
+        val engine = MockEngine {
+            respond(
+                content = "",
+                status = HttpStatusCode.OK,
+                headers = headersOf(
+                    "Public-Key-Pins" to listOf("pin-sha256=\"abc\""),
+                    HttpHeaders.ContentEncoding to listOf("br")
+                )
+            )
+        }
+        val apiClient = ApiClient(tokenProvider, networkMonitor, offlineCache, "https://test", engine)
+
+        apiClient.checkIn("vault-1", "idem-1")
+
+        assertEquals(pinsBefore + 1, HpkpTelemetry.pinHeadersSeen)
+        assertEquals(decompressedBefore + 1, ApiResponseDecompressionMetrics.decompressedResponses)
     }
 
     private fun hmacSha256(key: String, data: String): String {

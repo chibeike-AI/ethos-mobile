@@ -112,6 +112,14 @@ class PendingActionSyncWorker @AssistedInject constructor(
                                 Json.decodeFromString<CreateVaultRequest>(item.payloadJson!!),
                                 item.idempotencyKey
                             )
+                        PendingActionType.DEPOSIT -> {
+                            val payload = Json.decodeFromString<DepositPayload>(item.payloadJson!!)
+                            apiClient.deposit(payload.vaultId, payload.amount, item.idempotencyKey)
+                        }
+                        PendingActionType.WITHDRAW -> {
+                            val payload = Json.decodeFromString<WithdrawPayload>(item.payloadJson!!)
+                            apiClient.withdraw(payload.vaultId, payload.amount, item.idempotencyKey)
+                        }
                     }
                 }
             }.awaitAll()
@@ -190,6 +198,32 @@ class PendingActionSyncWorker @AssistedInject constructor(
             else -> try {
                 Json.decodeFromString<CreateVaultRequest>(item.payloadJson)
                 null
+            } catch (e: Exception) {
+                "unparseable payloadJson"
+            }
+        }
+        PendingActionType.DEPOSIT -> when {
+            item.payloadJson.isNullOrBlank() -> "missing payloadJson"
+            else -> try {
+                val payload = Json.decodeFromString<DepositPayload>(item.payloadJson)
+                when {
+                    payload.vaultId.isBlank() -> "missing vaultId"
+                    payload.amount <= 0L -> "invalid amount"
+                    else -> null
+                }
+            } catch (e: Exception) {
+                "unparseable payloadJson"
+            }
+        }
+        PendingActionType.WITHDRAW -> when {
+            item.payloadJson.isNullOrBlank() -> "missing payloadJson"
+            else -> try {
+                val payload = Json.decodeFromString<WithdrawPayload>(item.payloadJson)
+                when {
+                    payload.vaultId.isBlank() -> "missing vaultId"
+                    payload.amount <= 0L -> "invalid amount"
+                    else -> null
+                }
             } catch (e: Exception) {
                 "unparseable payloadJson"
             }

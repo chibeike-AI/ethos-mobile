@@ -115,6 +115,17 @@ struct SettingsView: View {
                 Text("Feedback")
             }
 
+            Section {
+                NavigationLink {
+                    NotificationPreferencesView()
+                } label: {
+                    Label("Notification Preferences", systemImage: "bell.badge")
+                }
+                .accessibilityIdentifier("notification-preferences-link")
+            } header: {
+                Text("Notifications")
+            }
+
             #if DEBUG
             Section {
                 NavigationLink("Notification Log", destination: NotificationDebugView())
