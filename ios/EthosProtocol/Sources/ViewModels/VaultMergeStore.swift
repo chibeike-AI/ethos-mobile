@@ -2,9 +2,10 @@ import Foundation
 
 /// Issue #474: records a local "duplicate merge" decision.
 ///
-/// There is no server-side vault deletion or merge API — vault deletion in
-/// this client isn't implemented at all (VaultRowView.performDelete shows a
-/// "not yet implemented" error) — so an actual server-side merge of two
+/// There is no server-side vault deletion or merge API — vault deletion is
+/// hidden behind `VaultDeletionFeature.isEnabled` (off by default, #984) and
+/// still shows a "not yet implemented" error if it is ever enabled — so an
+/// actual server-side merge of two
 /// vaults' funds/state isn't something this client can do. What's
 /// implementable, and what this provides: hide the duplicate from the main
 /// vault list (it still exists and is still checked-in-able if the user
