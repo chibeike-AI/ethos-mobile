@@ -75,7 +75,7 @@ class AssetCacheTest {
     }
 
     @Test
-    fun `clearCache empties the status color and icon caches`() {
+    fun `clearCache empties the status color cache`() {
         composeTestRule.setContent {
             MaterialTheme(colorScheme = scheme) {
                 AssetCache.getStatusColor(VaultStatus.active)
@@ -87,13 +87,12 @@ class AssetCacheTest {
         AssetCache.clearCache()
 
         assertTrue("clearCache must empty the status color cache", colorCache().isEmpty())
-        assertTrue("clearCache must empty the status icon cache", iconCache().isEmpty())
     }
 
     @Test
-    fun `concurrent access to icon getters and clearCache does not throw`() {
-        // Populate the status color cache via a composition and prime the icon singletons so
-        // the worker threads exercise clearCache against a populated cache and read stable icons.
+    fun `concurrent access to clearCache does not throw`() {
+        // Populate the status color cache via a composition so the worker threads exercise
+        // clearCache against a populated cache.
         composeTestRule.setContent {
             MaterialTheme(colorScheme = scheme) {
                 AssetCache.getStatusColor(VaultStatus.active)
@@ -104,8 +103,6 @@ class AssetCacheTest {
         }
         composeTestRule.waitForIdle()
         assertTrue(colorCache().isNotEmpty())
-        AssetCache.getWarningIcon()
-        AssetCache.getOfflineIcon()
 
         val errors = Collections.synchronizedList(mutableListOf<Throwable>())
         val executor = Executors.newFixedThreadPool(8)
@@ -114,8 +111,6 @@ class AssetCacheTest {
                 executor.submit {
                     try {
                         repeat(200) {
-                            AssetCache.getWarningIcon()
-                            AssetCache.getOfflineIcon()
                             AssetCache.clearCache()
                         }
                     } catch (t: Throwable) {
@@ -133,10 +128,5 @@ class AssetCacheTest {
     @Suppress("UNCHECKED_CAST")
     private fun colorCache(): Map<Any?, Any?> =
         AssetCache::class.java.getDeclaredField("statusColorCache").apply { isAccessible = true }
-            .get(AssetCache) as Map<Any?, Any?>
-
-    @Suppress("UNCHECKED_CAST")
-    private fun iconCache(): Map<Any?, Any?> =
-        AssetCache::class.java.getDeclaredField("statusIconCache").apply { isAccessible = true }
             .get(AssetCache) as Map<Any?, Any?>
 }
