@@ -242,6 +242,16 @@ class VaultStatusWidget : AppWidgetProvider() {
                     R.id.widget_error_indicator,
                     if (hasError) android.view.View.VISIBLE else android.view.View.GONE
                 )
+                setTextViewText(
+                    R.id.widget_error_indicator,
+                    context.getString(R.string.widget_error_sync_failed) + " · " +
+                        context.getString(R.string.widget_error_tap_retry)
+                )
+                setContentDescription(
+                    R.id.widget_error_indicator,
+                    context.getString(R.string.widget_error_sync_failed) + ". " +
+                        context.getString(R.string.widget_error_tap_retry) + "."
+                )
 
                 // #439: If vault_widget.xml does NOT yet have a res/layout-night/ variant,
                 // apply programmatic dark/light overrides here.  These mirror the colours in

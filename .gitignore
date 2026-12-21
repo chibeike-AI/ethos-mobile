@@ -1,56 +1,6 @@
 # ── Python / CI scripts ───────────────────────────────────────────────────────
 __pycache__/
 *.pyc
-<<<<<<< HEAD
-
-# Android build outputs
-android/.gradle/
-android/build/
-android/app/build/
-android/dependency-check-data/
-android/dependency-check-output.log
-
-# Android local configuration (never committed)
-android/local.properties
-
-# iOS build outputs
-ios/EthosProtocol/Xcode/
-ios/EthosProtocol/*.xcarchive/
-ios/EthosProtocol/EthosProtocol.xcarchive/
-
-# Xcode derived data and user-specific settings
-*.xcuserdata/
-xcuserdata/
-*.xcworkspace/xcuserdata/
-DerivedData/
-*.hmap
-*.ipa
-*.dSYM.zip
-
-# Swift Package Manager
-.build/
-.swiftpm/
-
-# Paparazzi screenshot test snapshots (generated; verified in CI, not stored in source)
-**/src/test/snapshots/images/
-**/src/test/snapshots/videos/
-
-# Gradle wrapper jar (fetched by CI; large binary)
-gradle/wrapper/gradle-wrapper.jar
-
-# IDE and OS files
-.idea/
-*.iml
-.DS_Store
-Thumbs.db
-
-# Environment / secrets (never committed)
-.env
-*.keystore
-*.jks
-google-services.json
-GoogleService-Info.plist
-=======
 *.pyo
 
 # ── macOS ─────────────────────────────────────────────────────────────────────
@@ -82,6 +32,7 @@ local.properties
 **/src/test/snapshots/
 **/snapshots/images/
 **/__snapshots__/
+*.snap
 
 # ── iOS / Xcode build artefacts (see also ios/EthosProtocol/.gitignore) ───────
 ios/EthosProtocol/Xcode/
@@ -97,6 +48,39 @@ xcuserdata/
 **/ReferenceImages/
 **/FailureDiffs/
 
+# ── Loose fix/test scratch files at the repo root ─────────────────────────────
+# Issue work happens in android/ ios/ shared/ source trees. Patch-like scratch
+# files ("*_fixes.*", "<Class>Test.kt") and issue-numbered snippets ("*_801.swift")
+# at the root belong to no build and must never be committed again.
+/*_fixes.kt
+/*_fixes.swift
+/*_fixes.java
+/*_fixes.ts
+/*_fixes.js
+/*Test.kt
+/*Test.java
+/*Test.swift
+/*Tests.kt
+/*Tests.swift
+/*_[0-9]*.swift
+/*_[0-9]*.kt
+/*_[0-9]*.java
+/scratch/
+/notes/
+/tmp/
+*.orig
+*.rej
+*.patch
+*.diff
+*.orig
+*.rej
+*.patch
+*.diff
+.codex/
+.cursor/
+.aider*
+*.log
+
 # ── Secrets / credentials (never commit) ─────────────────────────────────────
 google-services.json
 GoogleService-Info.plist
@@ -107,5 +91,16 @@ GoogleService-Info.plist
 *.mobileprovision
 .env
 .env.*
+.env.local
 secrets.properties
->>>>>>> upstream/main
+
+
+# ── Node / JS ─────────────────────────────────────────────────────────────────
+node_modules/
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
+*.log
+
+# ── Jest / snapshot tests ─────────────────────────────────────────────────────
+*.snap
+

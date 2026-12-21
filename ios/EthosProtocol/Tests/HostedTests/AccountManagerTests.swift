@@ -117,6 +117,23 @@ final class AccountManagerTests: XCTestCase {
     // update) without needing a real network call, mirroring the case where the
     // server session was already invalidated by the time removal is requested.
 
+    func test_removeAccount_clearsPersistedPendingVerification() async throws {
+        let account = try XCTUnwrap(addAccount(token: UUID().uuidString, label: "Removal"))
+        defer { KeychainService.shared.deleteToken() }
+        // Exercise local removal without a server revocation request.
+        KeychainService.shared.deleteToken(accountId: account.id)
+        let sessions = PendingTwoFactorSessionStore.shared
+        let vaultID = UUID().uuidString
+        defer { sessions.clear(for: vaultID) }
+        sessions.save(.init(method: .email, codeSent: true, createdAt: Date()), for: vaultID)
+        XCTAssertNotNil(sessions.session(for: vaultID))
+
+        try await manager.removeAccount(account.id)
+
+        XCTAssertFalse(manager.accounts.contains { $0.id == account.id })
+        XCTAssertNil(PendingTwoFactorSessionStore().session(for: vaultID))
+    }
+
     func test_removeInactiveAccount_removesItFromRosterAndDeletesToken() async throws {
         // Add account A (will be active) and account B (will be inactive).
         guard let accountA = addAccount(token: "token-rm-a-\(UUID().uuidString)", label: "Active") else {
@@ -170,5 +187,44 @@ final class AccountManagerTests: XCTestCase {
                      "activeAccountId must be nil after removing the active account")
         XCTAssertNil(UserDefaults.standard.string(forKey: "com.ethosprotocol.active_account_id"),
                      "UserDefaults active account key must be cleared")
+    }
+
+    // MARK: - #944 Per-vault local stores cleared on account switch
+
+    func test_switchTo_hidesPreviousAccountsVaultTagsAndHistory() {
+        guard let accountA = addAccount(token: "token-944-a-\(UUID().uuidString)", label: "944-A") else {
+            return XCTFail("Precondition: failed to add account A")
+        }
+        guard let accountB = addAccount(token: "token-944-b-\(UUID().uuidString)", label: "944-B") else {
+            return XCTFail("Precondition: failed to add account B")
+        }
+        // B is active. Simulate account A's locally-stored, globally-keyed data for a
+        // vault ID that account B's roster could plausibly reuse.
+        _ = manager.switchTo(accountA.id)
+        let sharedVaultId = "vault-shared-\(UUID().uuidString)"
+        VaultTagStore.addTag("family", to: sharedVaultId)
+        VaultActionLog.record(.checkIn, for: sharedVaultId)
+        VaultMergeStore.merge("merged-away-id", into: sharedVaultId)
+        DuplicateVaultLogger.shared.logDeduplication(count: 1)
+        NotificationDeliveryLog.shared.record(kind: .delivered, source: .push,
+                                               eventType: "ttl_warning", vaultID: sharedVaultId)
+
+        XCTAssertFalse(VaultTagStore.tags(for: sharedVaultId).isEmpty, "Precondition: tag recorded for A")
+        XCTAssertFalse(VaultActionLog.history(for: sharedVaultId).isEmpty, "Precondition: history recorded for A")
+
+        // Switching to B must wipe all five global-keyed stores so B never sees A's data,
+        // even for the same vault ID.
+        _ = manager.switchTo(accountB.id)
+
+        XCTAssertTrue(VaultTagStore.tags(for: sharedVaultId).isEmpty,
+                     "Switching accounts must clear the previous account's vault tags (#944)")
+        XCTAssertTrue(VaultActionLog.history(for: sharedVaultId).isEmpty,
+                     "Switching accounts must clear the previous account's vault action history (#944)")
+        XCTAssertTrue(VaultMergeStore.hiddenVaultIds().isEmpty,
+                     "Switching accounts must clear the previous account's vault merge decisions (#944)")
+        XCTAssertTrue(DuplicateVaultLogger.shared.getEvents().isEmpty,
+                     "Switching accounts must clear the previous account's duplicate-vault log (#944)")
+        XCTAssertTrue(NotificationDeliveryLog.shared.recentEvents().isEmpty,
+                     "Switching accounts must clear the previous account's notification delivery log (#944)")
     }
 }

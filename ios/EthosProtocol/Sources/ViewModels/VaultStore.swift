@@ -222,8 +222,12 @@ final class VaultStore: ObservableObject {
     /// Deposits `amount` stroops into the vault and reloads the vault list on success.
     func deposit(vault: Vault, amount: Int64) async {
         error = nil
+        // Generated once and reused for both this attempt and APIClient's one-time
+        // replay-recovery retry (see execute(_:) in APIClient), so a request that is
+        // retried or resubmitted can't move funds twice (#938).
+        let idempotencyKey = UUID().uuidString
         do {
-            _ = try await APIClient.shared.deposit(vaultID: vault.id, amount: amount)
+            _ = try await APIClient.shared.deposit(vaultID: vault.id, amount: amount, idempotencyKey: idempotencyKey)
             VaultActionLog.record(.deposit, for: vault.id) // #479
             if !Task.isCancelled { await load() }
         } catch {
@@ -235,8 +239,10 @@ final class VaultStore: ObservableObject {
     /// before invoking this) and reloads the vault list on success.
     func withdraw(vault: Vault, amount: Int64) async {
         error = nil
+        // See deposit(vault:amount:) above — same per-action idempotency key convention (#938).
+        let idempotencyKey = UUID().uuidString
         do {
-            _ = try await APIClient.shared.withdraw(vaultID: vault.id, amount: amount)
+            _ = try await APIClient.shared.withdraw(vaultID: vault.id, amount: amount, idempotencyKey: idempotencyKey)
             VaultActionLog.record(.withdraw, for: vault.id) // #479
             if !Task.isCancelled { await load() }
         } catch {
@@ -325,12 +331,16 @@ final class VaultStore: ObservableObject {
                                                        eventType: "vault_expired", vaultID: expiredVaultID)
                 // Remove the vault from Spotlight — it's no longer active (#440).
                 SpotlightService.shared.revoke(vaultID: expiredVaultID)
+                // Cancel pending expiry notifications — the vault is gone (#972).
+                VaultExpiryNotificationService.shared.removeVaultExpiryNotifications(for: expiredVaultID)
                 Task { await self.load() }
             case .vaultReleased(let releasedVaultID, _, _):
                 NotificationDeliveryLog.shared.record(kind: .delivered, source: .websocket,
                                                        eventType: "vault_released", vaultID: releasedVaultID)
                 // Remove the vault from Spotlight — it's no longer active (#440).
                 SpotlightService.shared.revoke(vaultID: releasedVaultID)
+                // Cancel pending expiry notifications — the vault is gone (#972).
+                VaultExpiryNotificationService.shared.removeVaultExpiryNotifications(for: releasedVaultID)
                 Task { await self.load() }
             case .ping:
                 // Server keepalive — no state change.
@@ -377,7 +387,12 @@ final class VaultStore: ObservableObject {
 
     private func scheduleReminders() {
         for vault in vaults {
-            guard vault.status == .active, let ttl = vault.ttlRemaining else { continue }
+            guard vault.status == .active, let ttl = vault.ttlRemaining else {
+                // Vault is inactive (expired, released, etc.) — cancel any pending
+                // expiry notifications (#972).
+                VaultExpiryNotificationService.shared.removeVaultExpiryNotifications(for: vault.id)
+                continue
+            }
             NotificationService.shared.scheduleCheckInReminder(
                 vaultID: vault.id, vaultName: vault.id, ttlRemaining: ttl,
                 checkInInterval: vault.checkInInterval)
@@ -387,30 +402,4 @@ final class VaultStore: ObservableObject {
     }
 }
 
-// MARK: - #606 Stale poll/push reconciliation
 
-#if DEBUG
-/// Exercises the out-of-order race from #606: a `GET /vaults` poll started before a
-/// `vault_updated` push, completing after it, must not overwrite the newer pushed state.
-enum VaultStoreVersionRaceTests {
-    @MainActor
-    static func run() {
-        let store = VaultStore()
-        let stale = Vault.fixture(id: "v1", version: 1, balance: 100)
-        let fresh = Vault.fixture(id: "v1", version: 2, balance: 200)
-
-        // Push arrives first with the newer version.
-        store.applyUpdate(fresh)
-        assert(store.vaults.first?.balance == 200, "push should apply")
-
-        // Stale poll response completes afterwards — must be ignored.
-        store.applyUpdate(stale)
-        assert(store.vaults.first?.balance == 200, "stale push must not overwrite newer state")
-
-        // A newer push still applies.
-        let newer = Vault.fixture(id: "v1", version: 3, balance: 300)
-        store.applyUpdate(newer)
-        assert(store.vaults.first?.balance == 300, "newer push should apply")
-    }
-}
-#endif

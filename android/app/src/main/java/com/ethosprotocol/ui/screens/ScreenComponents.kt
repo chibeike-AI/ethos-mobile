@@ -74,7 +74,7 @@ fun DestructiveConfirmationDialog(
                 Text(message, style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Type \"$requiredText\" to confirm.",
+                    stringResource(R.string.destructive_confirm_instruction, requiredText),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

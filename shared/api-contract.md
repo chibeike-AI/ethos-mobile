@@ -43,6 +43,27 @@ The server must:
 2. Check the nonce has not been seen before (e.g., store in Redis with TTL = token validity + 300 s).
 3. Reject (HTTP 400 or 409) if either check fails, with a JSON body `{"error": "replay_detected"}`.
 
+## Idempotency Key (#938)
+
+`POST /vaults/{id}/deposit` and `POST /vaults/{id}/withdraw` move funds, so a client that
+retries or resubmits one of these requests must not cause the action to happen twice.
+
+### Header
+
+| Header | Format | Description |
+|--------|--------|-------------|
+| `X-Idempotency-Key` | Client-generated UUID (36-char string) | Identifies one logical deposit or withdraw attempt. The server must recognize a repeated key for the same vault/endpoint and return the original result instead of moving funds again. |
+
+### Rules
+- Generated once per user action (one tap of Deposit/Withdraw), **not** once per HTTP attempt.
+- The **same** key is sent on the initial request and on APIClient's one-time
+  `replay_detected` recovery retry (see §Anti-Replay Protection) — only `X-Nonce` and
+  `X-Timestamp` are regenerated for that retry, `X-Idempotency-Key` is not.
+- Both clients generate the key the same way `checkIn`/`createVault` already do: `UUID()` on
+  iOS, `java.util.UUID.randomUUID()` on Android.
+- The key is optional on the wire (`X-Idempotency-Key` may be absent for endpoints that don't
+  move funds) but required for `deposit` and `withdraw` specifically.
+
 ## Endpoints
 
 ### Auth
@@ -52,10 +73,27 @@ The server must:
 | POST | `/auth/verify` | Verify passkey assertion, returns `AuthToken` |
 | POST | `/auth/register` | Register new passkey credential, returns `AuthToken` directly (#2) — no separate `/auth/verify` call is needed right after registering |
 | POST | `/auth/refresh` | Proactively refresh the current session before it expires, returns a new `AuthToken` (#3) |
-| POST | `/auth/recover/link` | Link a new passkey to an existing account, once identity is proven via email/backup code ("lost your device" recovery) |
+| POST | `/auth/recover/link` | iOS's "lost your device" recovery (#5): link a new passkey to an existing account in one call, once identity is proven via email + backup code |
+| POST | `/auth/recovery/initiate` | Android's "lost your device" recovery (#211), step 1 of 2: given `username`, emails a one-time code and returns a short-lived `recovery_token` naming that pending attempt — see ⚠️ below |
+| POST | `/auth/recovery/complete` | Android's "lost your device" recovery (#211), step 2 of 2: given the `recovery_token` from `initiate` plus new passkey credential data, links the passkey once the emailed code has been confirmed — see ⚠️ below |
 | GET | `/auth/sessions` | List active sessions (devices) holding a valid JWT for the calling account — see §Session/Device List (#208) |
 | DELETE | `/auth/sessions/{id}` | Revoke a single session by id ("Sign out this device") — see §Session/Device List (#208) |
 | DELETE | `/auth/sessions` | Revoke every session except the caller's current one ("Sign out all other devices") — see §Session/Device List (#208) |
+
+> ⚠️ **#935 — two platforms, two recovery protocols, same feature.** iOS's `#5` and
+> Android's `#211` were both meant to implement the one "lost your device" recovery
+> feature, but they ended up as genuinely different protocols: iOS proves identity
+> with an existing backup code in a single call (`/auth/recover/link`); Android
+> proves it with an emailed one-time code across two calls (`/auth/recovery/initiate`
+> then `/auth/recovery/complete`). Before this fix, only the iOS path was listed
+> here, so Android's calls were silently undocumented — see `RecoveryInitiateRequest`/
+> `RecoveryCompleteRequest` below for the second protocol's real shape. **Both are
+> listed here because both are real and shipped today, not because either is
+> endorsed as canonical.** Picking one and migrating the other client is a real
+> product/backend decision this file cannot make on its own (it needs the backend
+> owners' input on which flow the server is actually meant to support long-term);
+> until that happens, do not assume these are interchangeable, and do not assume
+> the backend supports both indefinitely.
 
 ### Vaults
 | Method | Path | Description |
@@ -97,6 +135,81 @@ the value returned by `X-Next-Cursor` back as the `cursor` query param.
 |--------|------|-------------|
 | POST | `/notifications/register` | Register push token |
 | DELETE | `/notifications/register` | Unregister push token |
+
+### Two-Factor Authentication (2FA) (#226–#227)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/vaults/{id}/2fa/status` | Get 2FA status for a vault |
+| POST | `/vaults/{id}/2fa/enable` | Enable 2FA (see Enable2FARequest) |
+| POST | `/vaults/{id}/2fa/verify` | Verify OTP; optionally request device trust (see Verify2FARequest / Verify2FAResponse) |
+| POST | `/vaults/{id}/2fa/disable` | Disable 2FA (requires biometric gate on client) |
+| POST | `/vaults/{id}/2fa/challenge` | Re-challenge for a session-locked vault |
+| POST | `/vaults/{id}/2fa/switch` | Switch 2FA method without disabling first (#225) |
+| POST | `/vaults/{id}/2fa/trust-device` | Request a device trust token explicitly (#226) |
+| POST | `/vaults/{id}/2fa/backup-codes/generate` | Generate 8 one-time backup codes (#224) |
+| GET | `/vaults/{id}/2fa/backup-codes/status` | Check whether backup codes have been generated and how many remain |
+| POST | `/vaults/{id}/2fa/session/clear` | Clear a 2FA session for a vault |
+
+#### Trusted Device (#226)
+
+When a user verifies their OTP with `trust_device: true`, the server issues a **device trust
+token** that the client stores securely (iOS: Keychain; Android: EncryptedSharedPreferences).
+On subsequent 2FA-gated requests for the same vault, the client includes the token as an
+`X-Device-Trust-Token` header; the server skips the interactive 2FA challenge if the token
+is valid.
+
+**Request flag (`Verify2FARequest`):**
+```json
+{ "otp": "string", "trust_device": false }
+```
+- `trust_device` defaults to `false` (opt-in). When `true`, the server includes a trust token
+  in the response.
+
+**Response (`Verify2FAResponse`):**
+```json
+{ "device_trust_token": "string | null", "expires_at": "ISO8601 | null" }
+```
+- `device_trust_token` is `null` when `trust_device` was `false` or the server declined to
+  issue a token.
+- `expires_at` is `null` when no token was issued; otherwise an ISO8601 timestamp marking
+  token expiry (30 days from issuance).
+
+**Explicit trust-device request (`TrustDeviceRequest` / `TrustDeviceResponse`):**
+```json
+// Request:
+{ "trust_device": true }
+
+// Response:
+{ "device_trust_token": "string", "expires_at": "ISO8601" }
+```
+
+**Token lifecycle:**
+- Tokens are valid for **30 days**.
+- Clients must check expiry before sending: if `now >= expires_at`, delete the token locally
+  and do not attach the header (the server will issue a fresh 2FA challenge instead).
+- The server returns `401` when it rejects a trust token (e.g. the token was revoked or has
+  expired server-side). Clients must delete the stored token on `401` and not resend it.
+
+**Per-vault scope:**
+- A trust token is scoped to a single vault. It must only be sent on requests whose path
+  contains the vault it was issued for (e.g. `/vaults/{id}/...`). Sending a token for vault A
+  on a request targeting vault B is an error.
+- iOS: `KeychainService.saveTrustToken(_:vaultID:expiresAt:)` / `loadTrustToken(vaultID:)` /
+  `deleteTrustToken(vaultID:)` / `deleteAllTrustTokens()`.
+- Android: `TokenProvider.saveTrustToken(vaultId, token, expiresAtIso)` /
+  `loadTrustToken(vaultId)` / `deleteTrustToken(vaultId)` / `clearAllTrustTokens()`.
+
+**Sign-out:**
+All stored trust tokens must be deleted on sign-out so a subsequent user on the same device
+does not inherit trusted-device bypasses from the previous account.
+(`AuthStore.signOut()` on iOS, `AuthViewModel.signOut()` on Android.)
+
+## Conditional Request Headers
+
+| Header | When sent | Description |
+|--------|-----------|-------------|
+| `X-Device-Trust-Token` | On 2FA-gated vault requests when a valid stored trust token exists for the vault | Opaque token issued by the server after a successful `verify2FA` with `trust_device: true`. Scoped to one vault. Valid 30 days. The server skips the 2FA gate when this token is present and valid. Clients delete the stored token on `401`. |
 
 ## WebSocket
 `wss://api.ethos-protocol.app/v1/ws?vault_id={id}` — real-time vault events for
@@ -509,13 +622,49 @@ normal WebAuthn registration ceremony against a `/auth/challenge` obtained for t
 account) rather than issuing a session directly. Clients call `POST /auth/verify`
 afterwards to authenticate with the newly linked passkey.
 
-**Expiry (#211):** the same applies to Android's `RecoveryCompleteRequest`/`recovery_token`,
-issued by `POST /auth/recovery/initiate` with a limited lifetime. If the recovery token/proof
-has expired by the time the client completes the ceremony, the server responds `401` with a
-human-readable message in the body: `{"error": "<message>"}` (e.g. `"Your recovery code has
-expired. Please request a new one."`). Clients must surface this message as-is rather than the
-generic "sign in again" copy normally shown for a `401`, and let the user request a fresh code
-instead of leaving them on a dead-end error.
+### RecoveryInitiateRequest / RecoveryInitiateResponse
+Android's alternative recovery protocol (#211) — see the ⚠️ note under §Auth above for why
+this coexists with `RecoverAccessLinkRequest` rather than replacing it.
+
+`POST /auth/recovery/initiate` request:
+```json
+{ "username": "string" }
+```
+Response:
+```json
+{
+  "recovery_token": "string",
+  "expires_at": "string (ISO 8601)"
+}
+```
+`username` identifies the account; the server emails a one-time code to that account's
+verified address and returns `recovery_token` naming this specific pending recovery attempt,
+valid until `expires_at`.
+
+### RecoveryCompleteRequest
+`POST /auth/recovery/complete` request:
+```json
+{
+  "recovery_token": "string",
+  "credential_id": "base64url",
+  "public_key": "base64url",
+  "client_data_json": "base64url"
+}
+```
+`recovery_token` must be the value returned by the matching `initiate` call, and the server is
+expected to tie it to confirmation of the emailed one-time code — the Android client never
+re-sends the code itself in this request, so the exact code-confirmation step is implied by
+its flow rather than independently documented here; this is a real open question for whoever
+answers the ⚠️ note's canonical-flow decision above, not something this doc can resolve on its
+own. `credential_id`/`public_key`/`client_data_json` are from a normal WebAuthn registration
+ceremony, the same as `RecoverAccessLinkRequest` above.
+
+**Expiry (#211):** if `recovery_token` has expired by the time the client calls `complete`, the
+server responds `401` with a human-readable message in the body: `{"error": "<message>"}` (e.g.
+`"Your recovery code has expired. Please request a new one."`). Clients must surface this
+message as-is rather than the generic "sign in again" copy normally shown for a `401`, and let
+the user request a fresh code instead of leaving them on a dead-end error. The same expired-proof
+handling applies to `RecoverAccessLinkRequest`'s email/backup-code proof on `/auth/recover/link`.
 
 ### BeneficiaryUpdateRequest
 ```json

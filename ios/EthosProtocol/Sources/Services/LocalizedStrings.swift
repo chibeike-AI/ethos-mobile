@@ -57,13 +57,6 @@ struct LocalizedStrings {
     static let balanceLabel = NSLocalizedString("Balance", comment: "Widget label for balance")
     static let beneficiaryLabel = NSLocalizedString("Beneficiary", comment: "Widget label for beneficiary")
 
-    static func durationFormat(days: UInt64, hours: UInt64) -> String {
-        if days > 0 {
-            return String(format: NSLocalizedString("%dd %dh remaining", comment: "Duration format with days and hours"), days, hours)
-        }
-        return String(format: NSLocalizedString("%dh remaining", comment: "Duration format with hours only"), hours)
-    }
-
     // MARK: - Widget Error State (#435)
     static let widgetErrorTitle = NSLocalizedString("Sync Failed", comment: "Widget error state title shown when data fetch fails")
     static let widgetErrorMessage = NSLocalizedString("Tap to retry", comment: "Widget error state prompt shown below error title")

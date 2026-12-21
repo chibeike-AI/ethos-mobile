@@ -19,8 +19,6 @@
 
     <!-- Widget strings -->
     <string name="widget_configure_title">Select Vault for Widget</string>
-    <string name="widget_balance_label">Balance</string>
-    <string name="widget_beneficiary_label">Beneficiary</string>
     <string name="widget_no_vaults">No vaults available</string>
     <!-- #435: Widget error state -->
     <string name="widget_error_sync_failed">Sync failed</string>
@@ -48,6 +46,8 @@
     <string name="sign_in_with_passkey">Sign in with Passkey</string>
     <string name="create_account">Create account</string>
     <string name="auth_too_many_attempts">Too many failed attempts. Try again in %1$ds.</string>
+    <!-- #965: entry point for account recovery on the sign-in screen -->
+    <string name="trouble_signing_in">Trouble signing in?</string>
 
     <!-- Account Registration strings -->
     <string name="register_title">Create Account</string>
@@ -66,7 +66,6 @@
     <string name="action_confirm">Confirm</string>
     <string name="action_continue">Continue</string>
     <string name="action_back">Back</string>
-    <string name="action_done">Done</string>
     <string name="action_verify">Verify</string>
     <string name="action_retry">Retry</string>
     <string name="action_accept">Accept</string>
@@ -106,8 +105,6 @@
     <string name="beneficiary_acceptance_title">Beneficiary Acceptance</string>
     <string name="beneficiary_vault_id_label">Vault ID</string>
     <string name="beneficiary_stellar_address_label">Beneficiary Stellar address</string>
-    <string name="beneficiary_accept_button">Accept</string>
-    <string name="beneficiary_decline_button">Decline</string>
 
     <!-- Manage Beneficiary strings -->
     <string name="manage_beneficiary_title">Manage Beneficiary</string>
@@ -116,7 +113,6 @@
     <string name="manage_beneficiary_from_label">From:</string>
     <string name="manage_beneficiary_to_label">To:</string>
     <string name="manage_beneficiary_new_address_label">New Beneficiary (Stellar address)</string>
-    <string name="manage_beneficiary_new_address_hint">Enter a valid Stellar address (56 characters, starting with G).</string>
     <string name="manage_beneficiary_error_empty">Enter a non-empty address that differs from the current beneficiary.</string>
     <string name="manage_beneficiary_confirm_change">Confirm Change</string>
 
