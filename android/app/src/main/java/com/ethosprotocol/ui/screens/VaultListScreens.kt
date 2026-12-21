@@ -42,6 +42,8 @@ import kotlinx.coroutines.withContext
 fun VaultListScreen(
     onVaultClick: (String) -> Unit,
     onDebugLogClick: (() -> Unit)? = null,
+    // #966: navigate to notification preferences from the top-bar settings action.
+    onNotificationPreferencesClick: (() -> Unit)? = null,
     vm: VaultViewModel = hiltViewModel()
 ) {
     TrackScreen("VaultList")
@@ -113,6 +115,10 @@ fun VaultListScreen(
                 // MainActivity's nav graph wires it in under BuildConfig.DEBUG).
                 onDebugLogClick?.let { onClick ->
                     IconButton(onClick = onClick) { Icon(Icons.Default.BugReport, stringResource(R.string.notification_log_title)) }
+                }
+                // #966: Settings entry — navigates to notification preferences.
+                onNotificationPreferencesClick?.let { onClick ->
+                    IconButton(onClick = onClick) { Icon(Icons.Default.Settings, "Notification preferences") }
                 }
                 IconButton(onClick = { showCreate = true }) { Icon(Icons.Default.Add, stringResource(R.string.vault_create_button)) }
             })
@@ -448,16 +454,22 @@ private fun StatusChip(status: VaultStatus) {
         VaultStatus.paused -> "Paused"
     }
     val color = status.statusColor()
-    AssistChip(
-        onClick = {},
-        label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+    // Plain Surface, not an AssistChip: a chip with no action ripples and is announced
+    // as a button by TalkBack, but tapping it does nothing (#998).
+    Surface(
         shape = RoundedCornerShape(50),
-        colors = AssistChipDefaults.assistChipColors(
-            containerColor = color.copy(alpha = 0.12f),
-            labelColor = color
-        ),
+        color = color.copy(alpha = 0.12f),
         border = androidx.compose.foundation.BorderStroke(1.dp, color.copy(alpha = 0.55f))
-    )
+    ) {
+        Text(
+            label,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
 }
 
 @Composable
