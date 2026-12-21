@@ -1,5 +1,14 @@
 import SwiftUI
 
+// MARK: - Feature flags
+
+/// Vault deletion is not supported by the backend yet — `shared/api-contract.md` has no
+/// delete-vault endpoint — so the destructive swipe action is hidden by default (#984).
+/// Turn it on only after the endpoint exists and both clients are wired to it.
+enum VaultDeletionFeature {
+    static let isEnabled = false
+}
+
 // MARK: - Vault List
 
 struct VaultListView: View {
@@ -284,6 +293,12 @@ struct VaultRowView: View {
     let vault: Vault
     @EnvironmentObject var vaultStore: VaultStore
     @State private var showDeleteConfirmation = false
+
+    /// Whether the destructive delete action is offered on this row. It stays off until
+    /// the backend exposes a delete-vault endpoint (#984).
+    static func deleteActionAvailable(featureEnabled: Bool = VaultDeletionFeature.isEnabled) -> Bool {
+        featureEnabled
+    }
     // Issue #477: VaultTagStore is a plain UserDefaults-backed store, not an
     // ObservableObject, so tags are mirrored into local @State and refreshed
     // after every mutation to drive re-rendering.
@@ -368,8 +383,10 @@ struct VaultRowView: View {
             .tint(.blue)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive, action: { showDeleteConfirmation = true }) {
-                Label("Delete", systemImage: "trash.fill")
+            if VaultRowView.deleteActionAvailable() {
+                Button(role: .destructive, action: { showDeleteConfirmation = true }) {
+                    Label("Delete", systemImage: "trash.fill")
+                }
             }
         }
         .alert("Delete Vault", isPresented: $showDeleteConfirmation) {
@@ -395,6 +412,9 @@ struct VaultRowView: View {
     }
 
     private func performDelete() {
+        // Guarded by VaultDeletionFeature so the confirmed action is never reachable
+        // until the backend supports deleting a vault (#984).
+        guard VaultRowView.deleteActionAvailable() else { return }
         triggerHaptic()
         Task {
             ifNotCancelled {
@@ -412,7 +432,7 @@ struct VaultRowView: View {
 struct StatusBadge: View {
     let status: Vault.VaultStatus
     var body: some View {
-        Text(status.rawValue.capitalized)
+        Text(statusLabel(status).capitalized)
             .font(.caption.bold())
             .lineLimit(1)
             .minimumScaleFactor(0.75)
@@ -427,6 +447,16 @@ struct StatusBadge: View {
         case .expired:  return .orange
         case .released: return .blue
         case .paused:   return .gray
+        case .unknown:  return .gray
+        }
+    }
+    private func statusLabel(_ status: Vault.VaultStatus) -> String {
+        switch status {
+        case .active:          return "active"
+        case .expired:         return "expired"
+        case .released:        return "released"
+        case .paused:          return "paused"
+        case .unknown(let s):  return s
         }
     }
 }

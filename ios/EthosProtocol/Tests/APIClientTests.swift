@@ -783,6 +783,27 @@ final class APIClientReplayRecoveryTests: XCTestCase {
         }
         XCTAssertEqual(attempts.count, 1, "GET requests must not be retried on replay_detected")
     }
+
+    // MARK: #938 Idempotency key is stable across a replay_detected retry
+
+    func test_deposit_400ReplayDetected_retriesWithSameIdempotencyKey() async throws {
+        let depositURL = "https://api.ethos-protocol.app/v1/vaults/vault-1/deposit"
+        let vaultJSON = #"{"id": "vault-1", "owner": "GABC", "beneficiary": "GXYZ", "balance": 100000000, "check_in_interval": 2592000, "last_check_in": "2026-01-01T00:00:00Z", "ttl_remaining": 1000000, "status": "active"}"#
+        enqueue(depositURL, status: 400, body: replayBody())
+        enqueue(depositURL, status: 200, body: Data(vaultJSON.utf8))
+
+        _ = try await client.deposit(vaultID: "vault-1", amount: 100, idempotencyKey: "fixed-key-1")
+
+        let attempts = SequencedMockURLProtocol.capturedRequests.filter {
+            $0.url?.absoluteString == depositURL
+        }
+        XCTAssertEqual(attempts.count, 2, "Expected exactly one retry after replay_detected")
+        XCTAssertEqual(header(attempts[0], "X-Idempotency-Key"), "fixed-key-1")
+        XCTAssertEqual(header(attempts[1], "X-Idempotency-Key"), "fixed-key-1",
+                       "The retry must reuse the same idempotency key, not generate a new one")
+        // X-Nonce still changes per attempt, same as every other mutating request (#609).
+        XCTAssertNotEqual(header(attempts[0], "X-Nonce"), header(attempts[1], "X-Nonce"))
+    }
 }
 
 // MARK: - #604 listAllVaults Pagination Guard Tests
@@ -858,5 +879,51 @@ final class APIClientListAllVaultsPaginationTests: XCTestCase {
         } catch APIError.serverError(let message) {
             XCTAssertFalse(message.isEmpty, "Pagination cap error should carry a user-showable message")
         }
+    }
+}
+
+// MARK: - #917 Explicit URLSession Timeouts
+
+final class APIClientTimeoutConfigurationTests: XCTestCase {
+
+    /// #917: The session configuration APIClient.shared builds its URLSession from must
+    /// carry explicit, finite timeouts rather than URLSessionConfiguration.default's
+    /// system defaults (60s request / 7-day resource).
+    func test_defaultSessionConfiguration_carriesExplicitTimeouts() {
+        let configuration = APIClient.makeDefaultSessionConfiguration()
+        XCTAssertEqual(configuration.timeoutIntervalForRequest, 30,
+                       "Request timeout should be the explicit 30s documented next to RetryPolicy.networkDefault")
+        XCTAssertEqual(configuration.timeoutIntervalForResource, 60,
+                       "Resource timeout should be the explicit 60s, far below the 7-day system default")
+    }
+}
+
+// MARK: - #918 Fail Gracefully on a Malformed API_BASE_URL Override
+
+final class APIClientBaseURLResolutionTests: XCTestCase {
+
+    private let defaultURL = URL(string: APIClient.defaultBaseURLString)!
+
+    /// #918: No override at all (Info.plist key absent) resolves to the built-in default.
+    func test_resolveBaseURL_nilOverride_usesDefault() {
+        XCTAssertEqual(APIClient.resolveBaseURL(override: nil), defaultURL)
+    }
+
+    /// #918: An empty override string must not crash — URL(string:) returns nil for an
+    /// empty string, and that nil must be caught and replaced with the default.
+    func test_resolveBaseURL_emptyOverride_fallsBackToDefault() {
+        XCTAssertEqual(APIClient.resolveBaseURL(override: ""), defaultURL)
+    }
+
+    /// #918: A non-empty but malformed override (a raw, unencoded space makes URL(string:)
+    /// return nil) must also fall back to the default rather than crashing.
+    func test_resolveBaseURL_malformedOverride_fallsBackToDefault() {
+        XCTAssertEqual(APIClient.resolveBaseURL(override: "not a valid url with spaces"), defaultURL)
+    }
+
+    /// #918: A well-formed override is used as-is, unaffected by the fallback path.
+    func test_resolveBaseURL_validOverride_isUsedDirectly() {
+        let override = "https://staging.ethos-protocol.app/v1"
+        XCTAssertEqual(APIClient.resolveBaseURL(override: override), URL(string: override)!)
     }
 }

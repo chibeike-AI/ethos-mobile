@@ -304,9 +304,8 @@ is distinct from "time to first API response" and from the current
   globally; if wired up as-is it would serve stale colors after a theme switch. Delete
   it or fix it before use.
 - **SHOULD** delete unused code rather than leaving it "for later" — see the dead
-  `AssetCache`, `BackgroundTaskConfiguration` functions, and the Android
-  `TokenRefreshManager`, whose `extendExpiry` rewrites only the local `expiresAt` with
-  no server call and would be a session-lifetime bug if wired up.
+  `AssetCache` and `BackgroundTaskConfiguration` functions. The dead Android
+  networking classes (`TokenRefreshManager`, `NetworkQualityManager`) were removed in #983.
 
 ### 3.7 Concurrency and main-thread discipline
 

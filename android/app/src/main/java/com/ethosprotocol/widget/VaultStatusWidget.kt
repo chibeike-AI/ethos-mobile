@@ -242,6 +242,16 @@ class VaultStatusWidget : AppWidgetProvider() {
                     R.id.widget_error_indicator,
                     if (hasError) android.view.View.VISIBLE else android.view.View.GONE
                 )
+                setTextViewText(
+                    R.id.widget_error_indicator,
+                    context.getString(R.string.widget_error_sync_failed) + " · " +
+                        context.getString(R.string.widget_error_tap_retry)
+                )
+                setContentDescription(
+                    R.id.widget_error_indicator,
+                    context.getString(R.string.widget_error_sync_failed) + ". " +
+                        context.getString(R.string.widget_error_tap_retry) + "."
+                )
 
                 // #439: If vault_widget.xml does NOT yet have a res/layout-night/ variant,
                 // apply programmatic dark/light overrides here.  These mirror the colours in
@@ -316,9 +326,19 @@ class VaultWidgetUpdateWorker @AssistedInject constructor(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
+<<<<<<< HEAD
+        // Pick the active vault with the lowest ttlRemaining — the same
+        // "most urgent vault" selection that iOS TTLTimelineProvider uses
+        // (min(by:) on ttlRemaining). Using firstOrNull() would show a
+        // different vault than iOS for accounts with multiple vaults.
+        val vault = (apiClient.listVaults() as? ApiResult.Success)?.data
+            ?.filter { it.status is VaultStatus.active }
+            ?.minByOrNull { it.ttlRemaining ?: Long.MAX_VALUE }
+=======
         // #484: Power usage metric for this background wake-up, so battery drain from
         // widget refreshes is observable (e.g. via logcat/bug reports) instead of opaque.
         logBatterySnapshot()
+>>>>>>> upstream/main
 
         val result = apiClient.listVaults()
         if (result is ApiResult.Success) {

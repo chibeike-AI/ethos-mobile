@@ -7,9 +7,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ethosprotocol.R
 import com.ethosprotocol.models.TwoFactorMethod
 import com.ethosprotocol.services.BiometricHelper
 import com.ethosprotocol.ui.TwoFactorViewModel
@@ -92,7 +94,7 @@ fun VaultDetailScreen(
                 .padding(16.dp)
                 .fillMaxSize()
         ) {
-            Text("Two-Factor Authentication", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.twofa_title), style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
 
             when {
@@ -101,7 +103,7 @@ fun VaultDetailScreen(
                     Text(state.error!!, color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.height(8.dp))
-                    OutlinedButton(onClick = { twoFactorVm.loadStatus(vaultId) }) { Text("Retry") }
+                    OutlinedButton(onClick = { twoFactorVm.loadStatus(vaultId) }) { Text(stringResource(R.string.action_retry)) }
                 }
                 state.status != null -> {
                     val twoFaStatus = state.status!!
@@ -112,7 +114,7 @@ fun VaultDetailScreen(
                         if (!twoFaStatus.verified) {
                             OutlinedButton(onClick = { showVerify = true },
                                 modifier = Modifier.fillMaxWidth()) {
-                                Text("Verify Now")
+                                Text(stringResource(R.string.twofa_verify_now))
                             }
                             Spacer(Modifier.height(8.dp))
                         }
@@ -121,7 +123,7 @@ fun VaultDetailScreen(
                             OutlinedButton(
                                 onClick = { showSwitch = true },
                                 modifier = Modifier.fillMaxWidth()
-                            ) { Text("Switch Method") }
+                            ) { Text(stringResource(R.string.twofa_switch_method)) }
                             Spacer(Modifier.height(8.dp))
                         }
                         biometricError?.let {
@@ -148,18 +150,18 @@ fun VaultDetailScreen(
                             ),
                             modifier = Modifier.fillMaxWidth(),
                             enabled = !state.isLoading
-                        ) { Text("Disable 2FA") }
+                        ) { Text(stringResource(R.string.twofa_disable)) }
                     } else {
-                        Text("Status: Disabled")
+                        Text(stringResource(R.string.twofa_status_disabled))
                         Spacer(Modifier.height(8.dp))
                         Button(onClick = { showSetup = true },
                             modifier = Modifier.fillMaxWidth()) {
-                            Text("Enable 2FA")
+                            Text(stringResource(R.string.twofa_enable))
                         }
                     }
                 }
                 else -> {
-                    Text("Loading 2FA status…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(stringResource(R.string.twofa_loading), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }

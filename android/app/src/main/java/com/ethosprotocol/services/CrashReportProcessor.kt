@@ -23,19 +23,7 @@ data class CrashReport(
     val exceptionType: String,
     val exceptionMessage: String,
     val severity: CrashSeverity = CrashSeverity.MEDIUM,
-    val triageNote: String? = null,
-    val isAcknowledged: Boolean = false
-)
-
-data class CrashDashboardSummary(
-    val totalCrashes: Int,
-    val criticalCount: Int,
-    val highCount: Int,
-    val mediumCount: Int,
-    val lowCount: Int,
-    val unacknowledgedCount: Int,
-    val mostFrequentException: String?,
-    val lastCrashTimestampMs: Long?
+    val triageNote: String? = null
 )
 
 /**
@@ -159,34 +147,6 @@ class CrashReportProcessor(
         val order = listOf(CrashSeverity.LOW, CrashSeverity.MEDIUM, CrashSeverity.HIGH, CrashSeverity.CRITICAL)
         val minIdx = order.indexOf(minimumSeverity)
         return loadReports().filter { order.indexOf(it.severity) >= minIdx }
-    }
-
-    /**
-     * Mark a crash report as acknowledged by its [reportId].
-     * No-ops silently if the ID is not found.
-     */
-    fun acknowledge(reportId: String) {
-        val updated = loadReports().map { if (it.id == reportId) it.copy(isAcknowledged = true) else it }
-        saveReports(updated)
-    }
-
-    /** Build a [CrashDashboardSummary] from all currently stored reports. */
-    fun dashboardSummary(): CrashDashboardSummary {
-        val reports = loadReports()
-        val mostFreq = reports
-            .groupBy { it.exceptionType }
-            .maxByOrNull { it.value.size }
-            ?.key
-        return CrashDashboardSummary(
-            totalCrashes = reports.size,
-            criticalCount = reports.count { it.severity == CrashSeverity.CRITICAL },
-            highCount = reports.count { it.severity == CrashSeverity.HIGH },
-            mediumCount = reports.count { it.severity == CrashSeverity.MEDIUM },
-            lowCount = reports.count { it.severity == CrashSeverity.LOW },
-            unacknowledgedCount = reports.count { !it.isAcknowledged },
-            mostFrequentException = mostFreq,
-            lastCrashTimestampMs = reports.maxOfOrNull { it.timestampMs }
-        )
     }
 
     /**
