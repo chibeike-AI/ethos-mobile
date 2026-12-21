@@ -1,6 +1,7 @@
 package com.ethosprotocol
 
 import com.ethosprotocol.api.ApiClient
+import com.ethosprotocol.api.ApiResponseDecompressionMetrics
 import com.ethosprotocol.api.ApiResult
 import com.ethosprotocol.api.CacheEnvelope
 import com.ethosprotocol.api.NetworkMonitor

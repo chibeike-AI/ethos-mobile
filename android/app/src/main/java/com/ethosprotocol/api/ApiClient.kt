@@ -331,7 +331,7 @@ class ApiClient(
                 contentType(ContentType.Application.Json)
                 setBody(bodyBytes)
             }
-            ApiCompressionMetrics.record(response)
+            recordResponseMetrics(response)
             // #609: documented recovery for `replay_detected` (docs/api-error-codes.md) —
             // regenerate X-Nonce/X-Timestamp and retry the mutation exactly once. The
             // idempotency key is intentionally kept stable across the retry.
@@ -344,7 +344,7 @@ class ApiClient(
                     contentType(ContentType.Application.Json)
                     setBody(bodyBytes)
                 }
-                ApiCompressionMetrics.record(response)
+                recordResponseMetrics(response)
             }
             recordResponseDiagnostics("POST", path, response)
             val result = when (response.status.value) {
@@ -397,7 +397,7 @@ class ApiClient(
                 contentType(ContentType.Application.Json)
                 setBody(bodyBytes)
             }
-            ApiCompressionMetrics.record(response)
+            recordResponseMetrics(response)
             // #609: documented recovery for `replay_detected` (docs/api-error-codes.md) —
             // regenerate X-Nonce/X-Timestamp and retry the mutation exactly once.
             if (response.isReplayDetected()) {
@@ -409,7 +409,7 @@ class ApiClient(
                     contentType(ContentType.Application.Json)
                     setBody(bodyBytes)
                 }
-                ApiCompressionMetrics.record(response)
+                recordResponseMetrics(response)
             }
             recordResponseDiagnostics("DELETE", path, response)
             // Ktor does not throw on non-2xx responses by default, so the status must be

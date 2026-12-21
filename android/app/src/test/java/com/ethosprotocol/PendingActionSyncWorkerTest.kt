@@ -20,11 +20,13 @@ import com.ethosprotocol.api.NetworkMonitor
 import com.ethosprotocol.models.CreateVaultRequest
 import com.ethosprotocol.models.Vault
 import com.ethosprotocol.models.VaultStatus
+import com.ethosprotocol.services.DepositPayload
 import com.ethosprotocol.services.NotificationHelper
 import com.ethosprotocol.services.PendingAction
 import com.ethosprotocol.services.PendingActionDao
 import com.ethosprotocol.services.PendingActionSyncWorker
 import com.ethosprotocol.services.PendingActionType
+import com.ethosprotocol.services.WithdrawPayload
 import io.mockk.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -243,6 +245,82 @@ class PendingActionSyncWorkerTest {
         coVerify { apiClient.createVault(vaultReq, createVault.idempotencyKey) }
         coVerify { dao.delete(checkIn) }
         coVerify { dao.delete(createVault) }
+    }
+
+    @Test
+    fun `deposit action is dispatched with decoded payload and idempotency key`() = runTest {
+        val payload = DepositPayload(vaultId = "v1", amount = 20_000_000L)
+        val deposit = PendingAction(
+            id = 3,
+            type = PendingActionType.DEPOSIT,
+            vaultId = "v1",
+            payloadJson = Json.encodeToString(DepositPayload.serializer(), payload),
+            queuedAt = 3L,
+            idempotencyKey = "deposit-key-1"
+        )
+        coEvery { dao.getAll() } returnsMany listOf(listOf(deposit), emptyList())
+        coEvery { apiClient.deposit("v1", 20_000_000L, "deposit-key-1") } returns ApiResult.Success(makeVault())
+        coEvery { dao.markSynced(deposit.id) } just Runs
+        coEvery { dao.delete(deposit) } just Runs
+
+        val result = worker.doWork()
+
+        assertEquals(ListenableWorker.Result.success(), result)
+        coVerify(exactly = 1) { apiClient.deposit("v1", 20_000_000L, "deposit-key-1") }
+        coVerify { dao.markSynced(deposit.id) }
+        coVerify { dao.delete(deposit) }
+    }
+
+    @Test
+    fun `withdraw action is dispatched with decoded payload and idempotency key`() = runTest {
+        val payload = WithdrawPayload(vaultId = "v1", amount = 12_000_000L)
+        val withdraw = PendingAction(
+            id = 4,
+            type = PendingActionType.WITHDRAW,
+            vaultId = "v1",
+            payloadJson = Json.encodeToString(WithdrawPayload.serializer(), payload),
+            queuedAt = 4L,
+            idempotencyKey = "withdraw-key-1"
+        )
+        coEvery { dao.getAll() } returnsMany listOf(listOf(withdraw), emptyList())
+        coEvery { apiClient.withdraw("v1", 12_000_000L, "withdraw-key-1") } returns ApiResult.Success(makeVault())
+        coEvery { dao.markSynced(withdraw.id) } just Runs
+        coEvery { dao.delete(withdraw) } just Runs
+
+        val result = worker.doWork()
+
+        assertEquals(ListenableWorker.Result.success(), result)
+        coVerify(exactly = 1) { apiClient.withdraw("v1", 12_000_000L, "withdraw-key-1") }
+        coVerify { dao.markSynced(withdraw.id) }
+        coVerify { dao.delete(withdraw) }
+    }
+
+    @Test
+    fun `malformed deposit and withdraw rows are dead-lettered without calling api`() = runTest {
+        val badDeposit = PendingAction(
+            id = 5,
+            type = PendingActionType.DEPOSIT,
+            vaultId = "v1",
+            payloadJson = Json.encodeToString(DepositPayload.serializer(), DepositPayload("v1", 0L)),
+            queuedAt = 5L
+        )
+        val badWithdraw = PendingAction(
+            id = 6,
+            type = PendingActionType.WITHDRAW,
+            vaultId = "v1",
+            payloadJson = null,
+            queuedAt = 6L
+        )
+        coEvery { dao.getAll() } returnsMany listOf(listOf(badDeposit, badWithdraw), emptyList())
+        coEvery { dao.markDeadLetter(any()) } just Runs
+
+        val result = worker.doWork()
+
+        assertEquals(ListenableWorker.Result.success(), result)
+        coVerify(exactly = 0) { apiClient.deposit(any(), any(), any()) }
+        coVerify(exactly = 0) { apiClient.withdraw(any(), any(), any()) }
+        coVerify { dao.markDeadLetter(badDeposit.id) }
+        coVerify { dao.markDeadLetter(badWithdraw.id) }
     }
 
     private fun checkInAction(vaultId: String) = PendingAction(

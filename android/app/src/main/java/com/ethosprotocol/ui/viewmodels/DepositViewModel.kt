@@ -27,6 +27,7 @@ import com.ethosprotocol.models.Verify2FARequest
 import com.ethosprotocol.models.Verify2FAResponse
 import com.ethosprotocol.models.Switch2FARequest
 import com.ethosprotocol.models.BackupCodesResponse
+import com.ethosprotocol.services.DepositPayload
 import com.ethosprotocol.services.NotificationHelper
 import com.ethosprotocol.services.PasskeyException
 import com.ethosprotocol.services.PasskeyService
@@ -57,7 +58,10 @@ data class DepositUiState(
 
 @HiltViewModel
 class DepositViewModel @Inject constructor(
-    private val apiClient: ApiClient
+    private val apiClient: ApiClient,
+    private val pendingActionDao: PendingActionDao,
+    private val notificationHelper: NotificationHelper,
+    @ApplicationContext private val context: Context
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(DepositUiState())

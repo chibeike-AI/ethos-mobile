@@ -28,6 +28,7 @@ import com.ethosprotocol.models.Verify2FAResponse
 import com.ethosprotocol.models.Switch2FARequest
 import com.ethosprotocol.models.BackupCodesResponse
 import com.ethosprotocol.services.NotificationHelper
+import com.ethosprotocol.services.WithdrawPayload
 import com.ethosprotocol.services.PasskeyException
 import com.ethosprotocol.services.PasskeyService
 import com.ethosprotocol.services.PendingAction
@@ -57,7 +58,10 @@ data class WithdrawUiState(
 
 @HiltViewModel
 class WithdrawViewModel @Inject constructor(
-    private val apiClient: ApiClient
+    private val apiClient: ApiClient,
+    private val pendingActionDao: PendingActionDao,
+    private val notificationHelper: NotificationHelper,
+    @ApplicationContext private val context: Context
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(WithdrawUiState())
@@ -93,6 +97,19 @@ class WithdrawViewModel @Inject constructor(
                     }
                 }
             }
+        }
+    }
+
+    private suspend fun queueAction(action: PendingAction) {
+        pendingActionDao.insert(action)
+        val queuedCount = pendingActionDao.count()
+        notificationHelper.showQueuedActions(queuedCount)
+        PendingActionSyncWorker.schedule(context)
+        _state.update {
+            it.copy(
+                isLoading = false,
+                error = "Offline — request queued and will retry automatically"
+            )
         }
     }
 

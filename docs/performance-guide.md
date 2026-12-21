@@ -96,9 +96,10 @@ The `os_signpost` intervals appear natively in Instruments with no extra setup.
 - **Network** — request waterfall, including time spent waiting on the token-refresh
   single-flight.
 
-`StartupTracing.swift` provides a ready-made signpost interval scheme for cold start.
-Its intervals are defined but have **no call sites** today — see
-[§8](#8-known-gaps).
+`StartupTracing.swift` is the single iOS startup-timing implementation and provides
+a signpost interval scheme for cold start. `StartupTracing.markAppStart()` is called
+once per launch in `EthosProtocolApp.init()`; the remaining phase intervals are not
+yet wired — see [§8](#8-known-gaps).
 
 ### 2.3 Android profilers
 
@@ -642,7 +643,7 @@ any number here.
 | `getFirstFrameTimeMs()` | Records the pre-draw timestamp *before* registering the pre-draw listener; the real value is logged and discarded | `StartupPerformance.kt` |
 | `APMConfiguration` | **Dead code** — zero references on either platform; `PerformanceThresholds` is the operative set | iOS + Android |
 | Startup threshold (3 000 ms) | Published in the README, evaluated on neither platform | `APMConfiguration` |
-| `StartupTracing` (iOS) | Signpost intervals defined, **never called** | `StartupTracing.swift` |
+| `StartupTracing` (iOS) | `markAppStart()` called in `EthosProtocolApp.init()`; remaining signpost intervals defined but not yet called | `StartupTracing.swift` |
 | Screen coverage | 3-4 screens per platform, added manually — the README's "no user action required" overstates it | `Views.swift`, `AuthScreens.kt`, `VaultListScreens.kt` |
 | Log subsystem | Three subsystem strings in one app; filtering by the documented one hides the others | `PerformanceMonitor` vs `BackgroundRefreshService` |
 

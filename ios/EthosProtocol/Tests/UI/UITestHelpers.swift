@@ -29,6 +29,10 @@ enum AccessibilityIdentifiers {
 
     // MARK: Offline Banner
     static let offlineBanner       = "offline-banner"
+
+    // MARK: Settings
+    static let settingsButton              = "Settings"
+    static let notificationPreferencesLink = "notification-preferences-link"
 }
 
 // MARK: - LaunchEnvironment Keys
