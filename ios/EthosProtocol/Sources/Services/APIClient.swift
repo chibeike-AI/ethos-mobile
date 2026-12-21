@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import QuartzCore
+import os.log
 
 enum APIError: LocalizedError {
     case unauthorized
@@ -72,9 +73,49 @@ public final class APIClient {
     private let retryPolicy: RetryPolicy
     private let networkMonitor: NetworkMonitor
 
+    /// #918: Fallback base URL used both when `API_BASE_URL` is absent from Info.plist
+    /// and when an override value is present but fails to parse as a URL.
+    static let defaultBaseURLString = "https://api.ethos-protocol.app/v1"
+
+    private static let log = OSLog(subsystem: "com.ethosprotocol", category: "APIClient")
+
+    // #917: Explicit timeouts for every request this client issues. Without these,
+    // URLSessionConfiguration.default leaves timeoutIntervalForRequest at the system
+    // default (60s) and — far more dangerously — timeoutIntervalForResource at the
+    // system default of 7 days, so a merely-stalled (not cleanly failed) connection
+    // can hold a request open almost indefinitely. These values are chosen alongside
+    // RetryPolicy.networkDefault (RetryPolicy.swift): up to 3 attempts, each a fresh
+    // URLSessionTask with its own `timeoutIntervalForResource` budget, so the worst
+    // case for a single logical call is bounded at roughly
+    // 3 * timeoutIntervalForResource + backoff delays (~1.5s of jittered exponential
+    // backoff) — generous enough for a slow mobile network, nowhere near the 7-day
+    // default.
+    static func makeDefaultSessionConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 60
+        return configuration
+    }
+
+    /// #918: Resolves the `API_BASE_URL` Info.plist override (if any) to a `URL`,
+    /// falling back to `defaultBaseURLString` — with a logged warning — when `override`
+    /// is present but fails to parse (covers both an empty string and a malformed one;
+    /// `URL(string:)` returns nil for both). A pure function of its input so it can be
+    /// exercised directly in tests without touching `Bundle.main`.
+    static func resolveBaseURL(override: String?) -> URL {
+        guard let override else { return URL(string: Self.defaultBaseURLString)! }
+        if let parsed = URL(string: override) {
+            return parsed
+        }
+        os_log(.error, log: Self.log,
+               "API_BASE_URL override %{public}@ is not a valid URL; falling back to the built-in default",
+               override)
+        return URL(string: Self.defaultBaseURLString)!
+    }
+
     private convenience init() {
-        let urlString = Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String
-            ?? "https://api.ethos-protocol.app/v1"
+        let override = Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String
+        let baseURL = Self.resolveBaseURL(override: override)
         // #117: Create a URLSession backed by PinningDelegate.
         // The delegate enforces public-key pinning against the hash(es) listed in
         // Info.plist under `TLS_PUBLIC_KEY_PINS`. Two entries should always be
@@ -82,11 +123,11 @@ public final class APIClient {
         // CertificatePinning.swift for the rotation strategy.
         let pinningDelegate = PinningDelegate()
         let session = URLSession(
-            configuration: .default,
+            configuration: Self.makeDefaultSessionConfiguration(),
             delegate: pinningDelegate,
             delegateQueue: nil
         )
-        self.init(baseURL: URL(string: urlString)!,
+        self.init(baseURL: baseURL,
                   session: session,
                   retryPolicy: .networkDefault)
     }
@@ -299,12 +340,12 @@ public final class APIClient {
         let _: EmptyBody = try await post(path: Self.path("/vaults", vaultID, "checkin"), body: EmptyBody(), idempotencyKey: idempotencyKey)
     }
 
-    func deposit(vaultID: String, amount: Int64) async throws -> Vault {
-        try await post(path: Self.path("/vaults", vaultID, "deposit"), body: ["amount": amount])
+    func deposit(vaultID: String, amount: Int64, idempotencyKey: String? = nil) async throws -> Vault {
+        try await post(path: Self.path("/vaults", vaultID, "deposit"), body: ["amount": amount], idempotencyKey: idempotencyKey)
     }
 
-    func withdraw(vaultID: String, amount: Int64) async throws -> Vault {
-        try await post(path: Self.path("/vaults", vaultID, "withdraw"), body: ["amount": amount])
+    func withdraw(vaultID: String, amount: Int64, idempotencyKey: String? = nil) async throws -> Vault {
+        try await post(path: Self.path("/vaults", vaultID, "withdraw"), body: ["amount": amount], idempotencyKey: idempotencyKey)
     }
 
     func updateBeneficiary(vaultID: String, newBeneficiary: String) async throws -> Vault {
@@ -507,7 +548,24 @@ public final class APIClient {
         if let token = bearerToken ?? KeychainService.shared.loadToken() {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
+        // #957 / #226: Attach the stored device trust token for the vault this request
+        // targets, if one exists and has not yet expired. The header is scoped per vault —
+        // the vault ID is extracted from paths like /vaults/{id}/2fa/verify.
+        if let vaultID = Self.vaultID(fromPath: path),
+           let trustToken = KeychainService.shared.loadTrustToken(vaultID: vaultID) {
+            req.setValue(trustToken, forHTTPHeaderField: "X-Device-Trust-Token")
+        }
         return req
+    }
+
+    /// Extracts the vault ID from a path of the form `/vaults/{id}/…`, decoding any
+    /// percent-encoding so the result matches the raw value used as a Keychain key.
+    /// Returns `nil` for paths that don't target a specific vault.
+    static func vaultID(fromPath path: String) -> String? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        // parts[0] == "vaults", parts[1] == vaultID
+        guard parts.count >= 2, parts[0] == "vaults" else { return nil }
+        return parts[1].removingPercentEncoding ?? parts[1]
     }
 
     // Anti-replay headers (task #121, see shared/api-contract.md).
@@ -640,6 +698,11 @@ public final class APIClient {
             // The token the server rejected is no longer valid — drop it locally so we
             // don't keep sending it, and so a relaunch correctly shows the sign-in screen.
             KeychainService.shared.deleteToken()
+            // #957 / #226: If the 401 targets a specific vault (e.g. the trust token was
+            // rejected), also delete that vault's trust token so it isn't re-sent.
+            if let vaultID = Self.vaultID(fromPath: request.url?.path ?? "") {
+                KeychainService.shared.deleteTrustToken(vaultID: vaultID)
+            }
             // #211: a 401 can carry a human-readable reason in its body (e.g. an expired
             // recovery token/proof on /auth/recover/link) — surface it instead of the
             // generic "Authentication required" so the caller isn't left on a dead end.

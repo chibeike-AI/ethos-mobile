@@ -53,7 +53,7 @@ jobs:
           java-version: "17"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -111,6 +111,12 @@ jobs:
       - name: Check com.ethosprotocol imports resolve to declarations
         run: python3 ../.github/scripts/check_kotlin_imports.py
 
+      - name: Check for unused Android string resources
+        run: python3 ../.github/scripts/check_unused_string_resources.py
+
+      - name: Check for declared but unreferenced Kotlin classes
+        run: python3 ../.github/scripts/check_unused_kotlin_classes.py
+
       - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
@@ -145,7 +151,7 @@ jobs:
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -221,6 +227,28 @@ jobs:
         run: |
           python3 ../.github/scripts/track_build_size.py android "${{ vars.ANDROID_BASE_SIZE_MB }}"
 
+      # #922: versionName used to be an unconditional literal, so a release could ship with
+      # the env-var plumbing silently falling back to the wrong default and nobody would
+      # notice until AppVersionChecker misbehaved on-device. This asserts the APK fastlane
+      # actually uploads carries the same versionName app/build.gradle.kts's literal default
+      # (or, on a real release build, ETHOS_VERSION_NAME) resolves to.
+      - name: Verify APK reports the expected versionName
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release.apk"
+          AAPT="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -1)/aapt"
+          ACTUAL=$("$AAPT" dump badging "$APK" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)
+          EXPECTED="${ETHOS_VERSION_NAME:-$(sed -n "s/.*gradleVersionName *= *\"\([^\"]*\)\".*/\1/p" app/build.gradle.kts | head -1)}"
+          if [ -z "$ACTUAL" ] || [ -z "$EXPECTED" ]; then
+            echo "::error::Could not determine actual ('$ACTUAL') or expected ('$EXPECTED') versionName"
+            exit 1
+          fi
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::APK versionName '$ACTUAL' does not match the expected '$EXPECTED'"
+            exit 1
+          fi
+          echo "APK versionName: $ACTUAL (matches expected)"
+
       # task #173: A release build must never ship placeholder certificate pins — the
       # failure mode is silent until every user hits a connection failure in production.
       # This inspects the pin value actually compiled into the release BuildConfig (falling
@@ -282,6 +310,32 @@ jobs:
           name: android-r8-mapping
           path: android/app/build/outputs/mapping/release/mapping.txt
           if-no-files-found: warn
+
+      # #952: Upload the R8 mapping file to Sentry so stack traces from release
+      # builds can be de-obfuscated in the Sentry dashboard. Gated on the
+      # SENTRY_AUTH_TOKEN secret so the step is a no-op in forks or runs where
+      # Sentry isn't configured — it never blocks the build in those cases.
+      - name: Upload R8 mapping to Sentry
+        if: ${{ env.SENTRY_AUTH_TOKEN != '' }}
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
+        run: |
+          # Extract versionName and versionCode from build.gradle.kts
+          VERSION_NAME=$(grep 'versionName\s*=' app/build.gradle.kts | grep -oE '"[^"]+"' | tr -d '"')
+          VERSION_CODE=$(grep 'versionCode\s*=' app/build.gradle.kts | grep -oE '[0-9]+' | head -1)
+          curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION="2.39.1" bash
+          sentry-cli releases \
+            --org "$SENTRY_ORG" --project "$SENTRY_PROJECT" \
+            new "android@${VERSION_NAME}+${VERSION_CODE}"
+          sentry-cli releases \
+            --org "$SENTRY_ORG" --project "$SENTRY_PROJECT" \
+            files "android@${VERSION_NAME}+${VERSION_CODE}" \
+            upload-proguard-mapping app/build/outputs/mapping/release/mapping.txt
+          sentry-cli releases \
+            --org "$SENTRY_ORG" --project "$SENTRY_PROJECT" \
+            finalize "android@${VERSION_NAME}+${VERSION_CODE}"
 
       # #178: VaultWebSocketClient was a dead stub duplicating the real, wired
       # VaultEventSocket client and was removed. Fail fast if it (or its
@@ -358,7 +412,7 @@ jobs:
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -418,7 +472,7 @@ jobs:
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -469,7 +523,7 @@ jobs:
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew

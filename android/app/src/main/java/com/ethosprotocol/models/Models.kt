@@ -110,6 +110,7 @@ object NetworkQualityDetector {
         preference.resolve(detect(context))
 }
 
+
 @Serializable
 data class Vault(
     val id: String,
@@ -404,7 +405,7 @@ data class TrustDeviceResponse(
 
 // MARK: - #224 Backup Codes Models
 
-@Serializable
+@Serializabl
 data class BackupCodesResponse(
     val codes: List<String>,
     @SerialName("generated_at") val generatedAt: String

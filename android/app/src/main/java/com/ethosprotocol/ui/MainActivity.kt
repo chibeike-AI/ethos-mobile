@@ -19,6 +19,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
@@ -29,14 +30,17 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.ethosprotocol.BuildConfig
+import com.ethosprotocol.security.SessionLockManager
 import com.ethosprotocol.services.BiometricHelper
 import com.ethosprotocol.services.PushTokenRegistrar
 import com.ethosprotocol.services.VaultDeepLink
 import com.ethosprotocol.services.VaultDeepLinkParser
 import com.ethosprotocol.ui.screens.AuthScreen
 import com.ethosprotocol.ui.screens.BeneficiaryAcceptanceScreen
+import com.ethosprotocol.ui.screens.DebugInfoScreen
 import com.ethosprotocol.ui.screens.DepositScreen
 import com.ethosprotocol.ui.screens.NotificationDebugScreen
+import com.ethosprotocol.ui.screens.NotificationPreferencesScreen
 import com.ethosprotocol.ui.screens.VaultDeepLinkScreen
 import com.ethosprotocol.ui.screens.VaultListScreen
 import com.ethosprotocol.ui.screens.WithdrawScreen
@@ -62,6 +66,12 @@ class MainActivity : FragmentActivity() {
 
     private val authVm: AuthViewModel by viewModels()
 
+    // Runs AppVersionChecker on startup (via its init block) and again on every
+    // foreground resume below, so a forced-update gate published by the server
+    // actually takes effect instead of only being reachable from AppModule's
+    // provider with nothing ever calling check() (#920).
+    private val appVersionVm: AppVersionCheckViewModel by viewModels()
+
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* result handled gracefully — denial does not break the app */ }
@@ -74,6 +84,7 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         pushTokenRegistrar.retryPendingIfNeeded()
+        appVersionVm.recheck()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -113,12 +124,23 @@ class MainActivity : FragmentActivity() {
                         }
                     }
                 )
-                AppNavigation(
-                    beneficiaryAccept = beneficiaryAccept,
-                    vaultDeepLink = vaultDeepLink,
-                    onBeneficiaryAcceptConsumed = { deepLinkViewModel.consumeBeneficiaryAccept() },
-                    onVaultDeepLinkConsumed = { deepLinkViewModel.consumeVaultDeepLink() }
-                )
+                val versionStatus by appVersionVm.status.collectAsStateWithLifecycle()
+                if (versionStatus is com.ethosprotocol.services.UpdateStatus.ForcedUpdate) {
+                    // Forced update blocks the entire app — don't render navigation underneath.
+                    AppVersionGate(vm = appVersionVm)
+                } else {
+                    Column(Modifier.fillMaxSize()) {
+                        AppVersionGate(vm = appVersionVm)
+                        Box(Modifier.weight(1f)) {
+                            AppNavigation(
+                                beneficiaryAccept = beneficiaryAccept,
+                                vaultDeepLink = vaultDeepLink,
+                                onBeneficiaryAcceptConsumed = { deepLinkViewModel.consumeBeneficiaryAccept() },
+                                onVaultDeepLinkConsumed = { deepLinkViewModel.consumeVaultDeepLink() }
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -246,7 +268,26 @@ private fun AppNavigation(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    // #964: Touch activity is tracked via the root composable pointer-input handler below.
+    // Every screen in the NavHost benefits automatically — no per-screen handler needed.
+    Box(
+        Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                // awaitPointerEventScope loops indefinitely; on any pointer down event
+                // (tap, scroll, drag) record the activity to reset the inactivity clock.
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitPointerEvent()
+                        SessionLockManager.recordActivity()
+                    }
+                }
+            }
+    ) {
+        // #964: Any touch on the root composable resets the session inactivity clock.
+        // Touch activity is tracked here so every screen benefits without each screen
+        // needing its own handler. API request successes also call recordActivity() via
+        // SessionLockManager.onRequestSucceeded() in ApiClient.
         NavHost(navController, startDestination = if (authState.isAuthenticated) "vaults" else "auth") {
             composable("auth") { AuthScreen(vm = authVm) }
             composable("vaults") {
@@ -254,13 +295,23 @@ private fun AppNavigation(
                     onVaultClick = { /* navigate to detail */ },
                     onDebugLogClick = if (BuildConfig.DEBUG) {
                         { navController.navigate("debug/notifications") }
-                    } else null
+                    } else null,
+                    // #966: navigate to notification preferences from the Settings icon.
+                    onNotificationPreferencesClick = { navController.navigate("settings/notifications") }
                 )
             }
             if (BuildConfig.DEBUG) {
                 composable("debug/notifications") {
                     NotificationDebugScreen(onBack = { navController.popBackStack() })
                 }
+                composable("debug/info") {
+                    DebugInfoScreen(onDismiss = { navController.popBackStack() })
+                }
+            }
+            // #966: Notification preferences route — reachable from the Settings icon on the
+            // vault list screen. Available in all build variants (not debug-only).
+            composable("settings/notifications") {
+                NotificationPreferencesScreen(onBack = { navController.popBackStack() })
             }
             composable("accept/{vaultId}/{token}") { backStack ->
                 val vaultId = backStack.arguments?.getString("vaultId") ?: return@composable

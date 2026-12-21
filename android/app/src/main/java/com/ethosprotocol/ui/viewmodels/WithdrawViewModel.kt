@@ -75,7 +75,10 @@ class WithdrawViewModel @Inject constructor(
      * too; this gate provides immediate UX feedback before the network round-trip.
      * Biometric auth must be completed by the caller before invoking this method.
      */
-    fun withdraw(vaultId: String, amountXlm: String, vaultBalanceStroops: Long) = viewModelScope.launch {
+    fun withdraw(vaultId: String, amountXlm: String, vaultBalanceStroops: Long) {
+        // Checked and set synchronously, before launching the coroutine — see
+        // DepositViewModel.deposit's identical comment for why (#937).
+        if (_state.value.isLoading) return
         val stroops = parseStroops(amountXlm)
         when {
             stroops == null || stroops <= 0 ->
@@ -84,25 +87,14 @@ class WithdrawViewModel @Inject constructor(
                 _state.update { it.copy(error = "Amount exceeds available balance.") }
             else -> {
                 _state.update { it.copy(isLoading = true, error = null) }
-                // Generated once and reused for any queued retry so a resubmission after a
-                // process death is identifiable to the server as a duplicate of this attempt.
+                // See DepositViewModel.deposit's identical comment (#938).
                 val idempotencyKey = java.util.UUID.randomUUID().toString()
-                when (val result = apiClient.withdraw(vaultId, stroops, idempotencyKey)) {
-                    is ApiResult.Success -> _state.update { it.copy(isLoading = false, isSuccess = true) }
-                    is ApiResult.Error -> _state.update { it.copy(isLoading = false, error = result.message) }
-                    ApiResult.NetworkUnavailable -> queueAction(
-                        PendingAction(
-                            type = PendingActionType.WITHDRAW,
-                            vaultId = vaultId,
-                            payloadJson = Json.encodeToString(
-                                WithdrawPayload.serializer(),
-                                WithdrawPayload(vaultId = vaultId, amount = stroops)
-                            ),
-                            queuedAt = System.currentTimeMillis(),
-                            dedupeKey = null,
-                            idempotencyKey = idempotencyKey
-                        )
-                    )
+                viewModelScope.launch {
+                    when (val result = apiClient.withdraw(vaultId, stroops, idempotencyKey = idempotencyKey)) {
+                        is ApiResult.Success -> _state.update { it.copy(isLoading = false, isSuccess = true) }
+                        is ApiResult.Error -> _state.update { it.copy(isLoading = false, error = result.message) }
+                        ApiResult.NetworkUnavailable -> _state.update { it.copy(isLoading = false, error = "No network") }
+                    }
                 }
             }
         }

@@ -10,11 +10,14 @@ struct VaultDetailView: View {
     @EnvironmentObject var vaultStore: VaultStore
     @State private var isCheckingIn = false
     @State private var biometricError: String?
+    @State private var showEnrollmentPrompt = false
     @State private var show2FASetup = false
     @State private var show2FAVerify = false
     @State private var show2FASwitch = false
     @State private var twoFactorStatus: TwoFactorStatus?
     @State private var twoFactorLoadError: String?
+    /// #974: backup-code status loaded alongside 2FA status when 2FA is enabled.
+    @State private var backupCodesStatus: BackupCodesStatus?
     @State private var showDeposit = false
     @State private var showWithdraw = false
     @State private var showManageBeneficiary = false
@@ -30,7 +33,7 @@ struct VaultDetailView: View {
         List {
             Section("Overview") {
                 LabeledContent("Balance", value: vault.formattedBalance)
-                LabeledContent("Status", value: vault.status.rawValue.capitalized)
+                LabeledContent("Status", value: vaultStatusLabel(vault.status).capitalized)
                 HStack {
                     Text("Beneficiary")
                     Spacer()
@@ -70,6 +73,15 @@ struct VaultDetailView: View {
                         if status.availableMethods.count > 1 {
                             Button("Switch Method") { show2FASwitch = true }
                         }
+                        // #974: show backup-code availability so the user knows whether they
+                        // have a recovery option if they lose their authenticator.
+                        if let bcs = backupCodesStatus {
+                            if bcs.generated {
+                                LabeledContent("Backup Codes", value: "\(bcs.remainingCount) remaining")
+                            } else {
+                                LabeledContent("Backup Codes", value: "Not generated")
+                            }
+                        }
                         Button("Disable 2FA", role: .destructive) { disable2FA() }
                     } else {
                         Button("Enable 2FA") { show2FASetup = true }
@@ -88,6 +100,13 @@ struct VaultDetailView: View {
                 .disabled(isCheckingIn || vault.status != .active)
                 if let error = biometricError {
                     Text(error).foregroundStyle(.red).font(.caption)
+                }
+                // #971: when biometric is not enrolled, offer a shortcut to system Settings.
+                if showEnrollmentPrompt {
+                    Button(action: { BiometricService.shared.openEnrollmentSettings() }) {
+                        Label("Set Up Face ID / Touch ID in Settings", systemImage: "faceid")
+                    }
+                    .font(.caption)
                 }
                 if vaultStore.queuedCheckInCount > 0 {
                     Label("Check-in queued — will retry automatically when back online", systemImage: "clock.arrow.circlepath")
@@ -185,7 +204,7 @@ struct VaultDetailView: View {
             NavigationStack { ManageBeneficiaryView(vault: vault) }
         }
         .sheet(isPresented: $showNotificationPreferences) {
-            NavigationStack { VaultNotificationPreferencesView(vaultID: vault.id) }
+            NavigationStack { VaultNotificationPreferencesView(vaultID: vault.id, currentVault: vault) }
         }
         .trackScreen("VaultDetail")
     }
@@ -195,6 +214,14 @@ struct VaultDetailView: View {
         do {
             let status = try await APIClient.shared.get2FAStatus(vaultID: vault.id)
             ifNotCancelled { twoFactorStatus = status }
+            // #974: load backup-code availability alongside 2FA status when 2FA is enabled.
+            if status.enabled {
+                if let bcs = try? await APIClient.shared.getBackupCodesStatus(vaultID: vault.id) {
+                    ifNotCancelled { backupCodesStatus = bcs }
+                }
+            } else {
+                ifNotCancelled { backupCodesStatus = nil }
+            }
         } catch {
             ifNotCancelled {
                 twoFactorLoadError = error.localizedDescription
@@ -272,6 +299,15 @@ struct VaultDetailView: View {
                     await vaultStore.checkIn(vault: vault)
                     HapticFeedbackService.shared.success()
                 }
+            } catch BiometricService.BiometricError.notEnrolled {
+                // #971: no biometric enrolled — show the error message with an enrolment
+                // prompt rather than a bare failure. The "Open Settings" affordance is
+                // rendered in the calling view alongside biometricError.
+                ifNotCancelled {
+                    HapticFeedbackService.shared.error()
+                    biometricError = BiometricService.BiometricError.notEnrolled.errorDescription
+                    showEnrollmentPrompt = true
+                }
             } catch {
                 ifNotCancelled {
                     HapticFeedbackService.shared.error()
@@ -284,5 +320,15 @@ struct VaultDetailView: View {
 
     private func formatDuration(_ seconds: UInt64) -> String {
         DateTimeFormatter.shared.formatDurationInSeconds(seconds)
+    }
+
+    private func vaultStatusLabel(_ status: Vault.VaultStatus) -> String {
+        switch status {
+        case .active:          return "active"
+        case .expired:         return "expired"
+        case .released:        return "released"
+        case .paused:          return "paused"
+        case .unknown(let s):  return s
+        }
     }
 }

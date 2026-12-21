@@ -1496,6 +1496,53 @@ final class VaultStoreTests: XCTestCase {
     }
 }
 
+// MARK: - #606 Stale-poll / push version-ordering tests
+
+/// Verifies that `VaultStore.applyUpdate(_:)` uses the per-vault `version` field to
+/// reject out-of-order updates — a fresh push that arrived before a slow poll completed
+/// must not be overwritten by the stale poll response.
+@MainActor
+final class VaultStoreVersionRaceTests: XCTestCase {
+
+    // Helper: build a vault with an explicit monotonic `version`.
+    private func makeVault(id: String, version: UInt64, balance: Int64) -> Vault {
+        Vault(id: id, owner: "GABC", beneficiary: "GXYZ", balance: balance,
+              checkInInterval: 2_592_000, lastCheckIn: Date(), ttlRemaining: 100_000,
+              status: .active, version: version)
+    }
+
+    /// A higher-version push must be accepted and visible in the store.
+    func test_fresherPush_isApplied() {
+        let store = VaultStore()
+        let fresh = makeVault(id: "v1", version: 2, balance: 200)
+        store.applyUpdate(fresh)
+        XCTAssertEqual(store.vaults.first?.balance, 200, "push with higher version should apply")
+    }
+
+    /// A lower-version push arriving after a newer one must be silently dropped.
+    func test_stalePush_doesNotOverwriteNewerState() {
+        let store = VaultStore()
+        let fresh = makeVault(id: "v1", version: 2, balance: 200)
+        let stale = makeVault(id: "v1", version: 1, balance: 100)
+        store.applyUpdate(fresh)
+        store.applyUpdate(stale)
+        XCTAssertEqual(store.vaults.first?.balance, 200,
+                       "stale push (version 1) must not overwrite newer state (version 2)")
+    }
+
+    /// After a stale push is dropped, an even-newer push must still be accepted.
+    func test_newerPushAfterStaleAttempt_isApplied() {
+        let store = VaultStore()
+        let fresh  = makeVault(id: "v1", version: 2, balance: 200)
+        let stale  = makeVault(id: "v1", version: 1, balance: 100)
+        let newer  = makeVault(id: "v1", version: 3, balance: 300)
+        store.applyUpdate(fresh)
+        store.applyUpdate(stale)
+        store.applyUpdate(newer)
+        XCTAssertEqual(store.vaults.first?.balance, 300, "newer push (version 3) should apply")
+    }
+}
+
 // MARK: - #24 Sign-Out Push Token Unregistration Tests
 
 @MainActor
@@ -2093,4 +2140,104 @@ private final class ReplayRejectionURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+// MARK: - #953 PendingCheckInStore Tests
+
+final class PendingCheckInStoreTests: XCTestCase {
+
+    func test_corruptFile_isPreservedAfterNewCheckInQueued() throws {
+        // Write corrupt bytes to a temp file, hand it to the store, then insert a
+        // new check-in. The corrupt file must still exist alongside the new queue.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PendingCheckInStoreTests-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let queueURL = dir.appendingPathComponent("pending_checkins.json")
+        // Write intentionally corrupt JSON
+        try Data("not valid json {{{".utf8).write(to: queueURL)
+
+        let store = PendingCheckInStore(fileURL: queueURL)
+        // Trigger load (happens inside insert)
+        store.insert(PendingCheckIn(vaultId: "v1", queuedAt: Date()))
+
+        // The corrupt file must have been moved aside
+        let corruptURL = dir.appendingPathComponent("pending_checkins.corrupt.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: corruptURL.path),
+                      "Corrupt queue file should be preserved as pending_checkins.corrupt.json")
+
+        // The corrupt file must contain the original invalid bytes
+        let preserved = try Data(contentsOf: corruptURL)
+        XCTAssertEqual(preserved, Data("not valid json {{{".utf8))
+
+        // The new queue file must contain only the newly inserted item
+        XCTAssertEqual(store.getAll().count, 1)
+        XCTAssertEqual(store.getAll().first?.vaultId, "v1")
+    }
+}
+
+// MARK: - #954 VaultStatus Unknown Decoding Tests
+
+extension VaultModelTests {
+
+    func test_vaultDecoding_unknownStatus_doesNotFailDecoding() throws {
+        let json = """
+        {
+          "id": "vault-future",
+          "owner": "GABC",
+          "beneficiary": "GXYZ",
+          "balance": 10000000,
+          "check_in_interval": 2592000,
+          "last_check_in": "2026-04-01T00:00:00Z",
+          "ttl_remaining": 86400,
+          "status": "frozen"
+        }
+        """.data(using: .utf8)!
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .iso8601
+        let vault = try decoder.decode(Vault.self, from: json)
+        if case .unknown(let s) = vault.status {
+            XCTAssertEqual(s, "frozen")
+        } else {
+            XCTFail("Expected .unknown(\"frozen\"), got \(vault.status)")
+        }
+        XCTAssertTrue(vault.status.isReadOnly)
+    }
+
+    func test_vaultDecoding_unknownStatus_vaultPageSucceeds() throws {
+        // A list with one known and one unknown status must decode fully, not fail.
+        let json = """
+        {
+          "vaults": [
+            {
+              "id": "v1", "owner": "GA", "beneficiary": "GB",
+              "balance": 1000000, "check_in_interval": 86400,
+              "last_check_in": "2026-04-01T00:00:00Z",
+              "status": "active"
+            },
+            {
+              "id": "v2", "owner": "GA", "beneficiary": "GB",
+              "balance": 2000000, "check_in_interval": 86400,
+              "last_check_in": "2026-04-01T00:00:00Z",
+              "status": "frozen"
+            }
+          ],
+          "next_cursor": null,
+          "has_more": false
+        }
+        """.data(using: .utf8)!
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .iso8601
+        let page = try decoder.decode(VaultPage.self, from: json)
+        XCTAssertEqual(page.vaults.count, 2)
+        XCTAssertEqual(page.vaults[0].status, .active)
+        if case .unknown(let s) = page.vaults[1].status {
+            XCTAssertEqual(s, "frozen")
+        } else {
+            XCTFail("Expected .unknown")
+        }
+    }
 }

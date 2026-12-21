@@ -4,16 +4,13 @@ package com.ethosprotocol.api
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.ethosprotocol.models.AuthToken
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import android.util.Base64
 import android.util.Log
 import java.io.File
 import java.security.MessageDigest
@@ -22,33 +19,6 @@ import java.time.Instant
 import java.util.Collections
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-
-/**
- * Quality tier derived from the active network. Higher tiers allow larger images and page sizes;
- * slower tiers (cellular, 2G) trade fidelity for responsiveness.
- */
-enum class NetworkQualityTier(val imageQuality: Int, val pageSize: Int) {
-    WIFI(imageQuality = 90, pageSize = 30),
-    FIVE_G(imageQuality = 85, pageSize = 25),
-    FOUR_G(imageQuality = 70, pageSize = 15),
-    TWO_G(imageQuality = 50, pageSize = 8)
-}
-
-/** User-facing quality preference. [AUTO] defers to the detected network tier. */
-enum class QualityPreference {
-    AUTO, HIGH, LOW;
-
-    /** Resolves this preference against the detected [tier], honouring explicit overrides. */
-    fun resolve(tier: NetworkQualityTier): NetworkQualityTier = when (this) {
-        AUTO -> tier
-        HIGH -> NetworkQualityTier.WIFI
-        LOW -> NetworkQualityTier.TWO_G
-    }
-}
 
 @Singleton
 class NetworkMonitor @Inject constructor(@ApplicationContext private val context: Context) {
@@ -61,137 +31,6 @@ class NetworkMonitor @Inject constructor(@ApplicationContext private val context
             val caps = cm.getNetworkCapabilities(network) ?: return false
             return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         }
-
-    /** Detects the active network and maps it to a [NetworkQualityTier]. */
-    fun currentTier(): NetworkQualityTier {
-        val cm = context.getSystemService(ConnectivityManager::class.java)
-        val network = cm.activeNetwork ?: return NetworkQualityTier.TWO_G
-        val caps = cm.getNetworkCapabilities(network) ?: return NetworkQualityTier.TWO_G
-        return when {
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NetworkQualityTier.WIFI
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> cellularTier(caps)
-            else -> NetworkQualityTier.FOUR_G
-        }
-    }
-
-    private fun cellularTier(caps: NetworkCapabilities): NetworkQualityTier = when {
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) -> NetworkQualityTier.WIFI
-        caps.linkDownstreamBandwidthKbps >= 20_000 -> NetworkQualityTier.FIVE_G
-        caps.linkDownstreamBandwidthKbps >= 2_000 -> NetworkQualityTier.FOUR_G
-        else -> NetworkQualityTier.TWO_G
-    }
-}
-
-/**
- * Resolves the effective [NetworkQualityTier] by combining the user's [QualityPreference] with the
- * network detected by [NetworkMonitor]. Persists the preference so it survives process restarts.
- */
-@Singleton
-class NetworkQualityManager @Inject constructor(
-    @ApplicationContext private val context: Context,
-    private val networkMonitor: NetworkMonitor
-) {
-    companion object {
-        private const val PREFS = "network_quality"
-        private const val KEY_PREFERENCE = "quality_preference"
-    }
-
-    private val prefs by lazy { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
-
-    /** The user's stored preference, defaulting to [QualityPreference.AUTO]. */
-    var preference: QualityPreference
-        get() = runCatching {
-            QualityPreference.valueOf(prefs.getString(KEY_PREFERENCE, null) ?: QualityPreference.AUTO.name)
-        }.getOrDefault(QualityPreference.AUTO)
-        set(value) {
-            prefs.edit().putString(KEY_PREFERENCE, value.name).apply()
-        }
-
-    /** The tier to use right now, after applying the user's preference over the detected network. */
-    fun effectiveTier(): NetworkQualityTier = preference.resolve(networkMonitor.currentTier())
-
-    /** Image quality (0-100) to request for the current effective tier. */
-    fun imageQuality(): Int = effectiveTier().imageQuality
-
-    /** API pagination limit to request for the current effective tier. */
-    fun pageSize(): Int = effectiveTier().pageSize
-}
-
-/**
- * Sliding-window token refresh. On each successful authenticated request the session's expiry
- * is extended, so active users are not logged out mid-session. A refresh is only attempted once
- * per [refreshIntervalMs] (default 5 minutes) to avoid hammering the auth endpoint. If the
- * refresh token itself has expired, the session is cleared and the caller is told to re-auth.
- */
-@Singleton
-class TokenRefreshManager @Inject constructor(
-    @ApplicationContext private val context: Context
-) {
-    companion object {
-        private const val TAG = "TokenRefresh"
-        const val DEFAULT_REFRESH_INTERVAL_MS = 5 * 60 * 1000L
-        private const val PREFS = "token_refresh"
-        private const val KEY_LAST_REFRESH = "last_refresh_at"
-    }
-
-    /** Minimum time between sliding-window refreshes. Configurable for tests. */
-    internal var refreshIntervalMs: Long = DEFAULT_REFRESH_INTERVAL_MS
-
-    /** How far past the current expiry a successful refresh extends the session. */
-    internal var extensionMs: Long = DEFAULT_REFRESH_INTERVAL_MS
-
-    private val prefs by lazy {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context,
-            PREFS,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
-    }
-
-    /**
-     * Called after a successful authenticated request. Extends [token]'s expiry when the sliding
-     * window allows a refresh. Returns the (possibly extended) token, or null when the refresh
-     * token has expired and the session must be re-established.
-     */
-    fun onSuccessfulRequest(token: AuthToken, now: Instant = Instant.now()): AuthToken? {
-        if (isRefreshTokenExpired(token, now)) {
-            Log.w(TAG, "Refresh token expired; clearing session")
-            clearSession()
-            return null
-        }
-        if (!shouldRefresh(now)) return token
-        val extended = extendExpiry(token, now)
-        prefs.edit().putLong(KEY_LAST_REFRESH, now.toEpochMilli()).apply()
-        return extended
-    }
-
-    /** True when enough time has elapsed since the last sliding-window refresh. */
-    fun shouldRefresh(now: Instant = Instant.now()): Boolean {
-        val last = prefs.getLong(KEY_LAST_REFRESH, 0L)
-        return now.toEpochMilli() - last >= refreshIntervalMs
-    }
-
-    /** Extends the token's expiry by [extensionMs] from [now]. */
-    fun extendExpiry(token: AuthToken, now: Instant = Instant.now()): AuthToken {
-        val newExpiry = now.plusMillis(extensionMs)
-        return token.copy(expiresAt = newExpiry)
-    }
-
-    /** True when the refresh token is missing or already past its expiry. */
-    fun isRefreshTokenExpired(token: AuthToken, now: Instant = Instant.now()): Boolean {
-        val refreshExpiry = token.refreshExpiresAt ?: return false
-        return !refreshExpiry.isAfter(now)
-    }
-
-    /** Clears the sliding-window bookkeeping so the next session starts fresh. */
-    fun clearSession() {
-        prefs.edit().remove(KEY_LAST_REFRESH).apply()
-    }
 }
 
 /**
@@ -229,7 +68,7 @@ object SecurityHeaderValidator {
             validateFrameOptions(normalized)
         )
         results.filter { !it.valid }.forEach { result ->
-            Log.w(TAG, "Invalid security header ${result.name}: ${result.reason}")
+            logWarning("Invalid security header ${result.name}: ${result.reason}")
             SecurityHeaderTelemetry.recordInvalid(result.name)
         }
         return Report(results)
@@ -265,13 +104,35 @@ object SecurityHeaderValidator {
             else -> HeaderResult(X_FRAME_OPTIONS, false, "expected DENY or SAMEORIGIN but was '$value'")
         }
     }
+
+    // Guarded so plain-JVM unit tests (which do not run the Android Log shadow)
+    // do not crash on a missing security header; telemetry is still recorded.
+    private fun logWarning(message: String) {
+        runCatching { Log.w(TAG, message) }
+    }
 }
 
 /** Tracks counts of invalid/missing security headers for debug/support diagnostics. */
 object SecurityHeaderTelemetry {
-    private val _invalidCounts = java.util.co
+    private val _invalidCounts = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    private val _totalInvalid = java.util.concurrent.atomic.AtomicLong(0)
 
-/* … truncated 3221 chars — edit only what you need near the top … */
+    val totalInvalid: Long get() = _totalInvalid.get()
+
+    fun invalidCount(name: String): Long = _invalidCounts[name]?.get() ?: 0L
+
+    fun counts(): Map<String, Long> = _invalidCounts.mapValues { it.value.get() }
+
+    fun recordInvalid(name: String) {
+        _invalidCounts.computeIfAbsent(name) { java.util.concurrent.atomic.AtomicLong(0) }.incrementAndGet()
+        _totalInvalid.incrementAndGet()
+    }
+
+    fun reset() {
+        _invalidCounts.clear()
+        _totalInvalid.set(0)
+    }
+}
 
 /**
  * Abstracted so PasskeyServiceTest can supply an in-memory fake without a real
@@ -442,7 +303,18 @@ class OfflineCache @Inject constructor(@ApplicationContext private val context: 
                 CacheTelemetry.recordHit()
             }
         } else {
-            CacheTelemetry.recordMiss()
+            // #926: a file that exists but fails to decode (corrupt envelope) is otherwise
+            // indistinguishable from a genuine cache miss, so it was never deleted — every
+            // later read re-parses (and re-fails on) the same file forever, and it keeps
+            // counting toward evictIfNeeded()'s size cap. Delete it here, the same way
+            // invalidate() removes an entry, and record it separately from a real miss.
+            if (File(dir, fileName).exists()) {
+                File(dir, fileName).delete()
+                accessOrder.keys.remove(fileName)
+                CacheTelemetry.recordCorrupt()
+            } else {
+                CacheTelemetry.recordMiss()
+            }
         }
         return envelope
     }
@@ -514,27 +386,7 @@ class OfflineCache @Inject constructor(@ApplicationContext private val context: 
         const val DEFAULT_MAX_AGE_MS = 24L * 60 * 60 * 1000 // 24 hours
     }
 }
-
-/** Tracks offline-cache access statistics for debug/support diagnostics. */
-object CacheTelemetry {
-    private val _hits = java.util.concurrent.atomic.AtomicLong(0)
-    private val _misses = java.util.concurrent.atomic.AtomicLong(0)
-    private val _staleServed = java.util.concurrent.atomic.AtomicLong(0)
-    private val _bytesWritten = java.util.concurrent.atomic.AtomicLong(0)
-
-    val hits: Long get() = _hits.get()
-    val misses: Long get() = _misses.get()
-    val staleServed: Long get() = _staleServed.get()
-    val bytesWritten: Long get() = _bytesWritten.get()
-
-    fun recordHit() { _hits.incrementAndGet() }
-    fun recordMiss() { _misses.incrementAndGet() }
-    fun recordStaleServed() { _staleServed.incrementAndGet() }
-    fun recordWrite(bytes: Long) { _bytesWritten.addAndGet(bytes.coerceAtLeast(0L)) }
-
-    fun reset() { _hits.set(0); _misses.set(0); _staleServed.set(0); _bytesWritten.set(0) }
-
-    fun snapshot() = CacheTelemetrySnapshot(hits, misses, staleServed, bytesWritten)
-}
-
-data class CacheTelemetrySnapshot(val hits: Long, val misses: Long, val staleServed: Long, val bytesWritten: Long)
+// CacheTelemetry / CacheTelemetrySnapshot live in api/CacheTelemetry.kt — this file used to
+// carry its own duplicate copy (a pre-existing, unrelated redeclaration compile error from
+// the #530 architecture split), which was removed here while touching load()'s telemetry
+// calls for #926.

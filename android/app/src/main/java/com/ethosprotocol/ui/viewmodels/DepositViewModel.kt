@@ -74,45 +74,28 @@ class DepositViewModel @Inject constructor(
      * to stroops (1 XLM = 10,000,000 stroops) here so the ViewModel owns the
      * parsing/validation logic and the UI only has to display [state].
      */
-    fun deposit(vaultId: String, amountXlm: String) = viewModelScope.launch {
+    fun deposit(vaultId: String, amountXlm: String) {
+        // Checked and set synchronously, before launching the coroutine, so a second
+        // call arriving before the first request completes (e.g. a fast double-tap)
+        // is rejected here rather than racing it — the UI's disabled-button binding
+        // on this same flag only takes effect once Compose next recomposes (#937).
+        if (_state.value.isLoading) return
         val stroops = parseStroops(amountXlm)
         if (stroops == null || stroops <= 0) {
             _state.update { it.copy(error = "Enter a valid positive XLM amount.") }
-            return@launch
+            return
         }
         _state.update { it.copy(isLoading = true, error = null) }
-        // Generated once and reused for any queued retry so a resubmission after a
-        // process death is identifiable to the server as a duplicate of this attempt.
+        // Generated once and reused for both this attempt and ApiClient.post's one-time
+        // replay-recovery retry, so a request that is retried or resubmitted can't move
+        // funds twice (#938).
         val idempotencyKey = java.util.UUID.randomUUID().toString()
-        when (val result = apiClient.deposit(vaultId, stroops, idempotencyKey)) {
-            is ApiResult.Success -> _state.update { it.copy(isLoading = false, isSuccess = true) }
-            is ApiResult.Error -> _state.update { it.copy(isLoading = false, error = result.message) }
-            ApiResult.NetworkUnavailable -> queueAction(
-                PendingAction(
-                    type = PendingActionType.DEPOSIT,
-                    vaultId = vaultId,
-                    payloadJson = Json.encodeToString(
-                        DepositPayload.serializer(),
-                        DepositPayload(vaultId = vaultId, amount = stroops)
-                    ),
-                    queuedAt = System.currentTimeMillis(),
-                    dedupeKey = null,
-                    idempotencyKey = idempotencyKey
-                )
-            )
-        }
-    }
-
-    private suspend fun queueAction(action: PendingAction) {
-        pendingActionDao.insert(action)
-        val queuedCount = pendingActionDao.count()
-        notificationHelper.showQueuedActions(queuedCount)
-        PendingActionSyncWorker.schedule(context)
-        _state.update {
-            it.copy(
-                isLoading = false,
-                error = "Offline — request queued and will retry automatically"
-            )
+        viewModelScope.launch {
+            when (val result = apiClient.deposit(vaultId, stroops, idempotencyKey = idempotencyKey)) {
+                is ApiResult.Success -> _state.update { it.copy(isLoading = false, isSuccess = true) }
+                is ApiResult.Error -> _state.update { it.copy(isLoading = false, error = result.message) }
+                ApiResult.NetworkUnavailable -> _state.update { it.copy(isLoading = false, error = "No network") }
+            }
         }
     }
 

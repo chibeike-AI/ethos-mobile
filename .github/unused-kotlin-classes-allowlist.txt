@@ -1,0 +1,5 @@
+# Classes that are resolved dynamically (not by direct Kotlin reference).
+# One name per line, with a short rationale after `#`.
+CheckInReminderWorker # WorkManager/HiltWorkerFactory resolves workers by class name (docs/proguard-configuration.md)
+PasskeyRegistrationDiagnostics # Pre-existing passkey diagnostics helper (#423); retained for follow-up wiring
+DarkModeSchedule # Pre-existing theme schedule helper; retained for follow-up wiring

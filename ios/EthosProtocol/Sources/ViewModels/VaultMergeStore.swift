@@ -2,9 +2,10 @@ import Foundation
 
 /// Issue #474: records a local "duplicate merge" decision.
 ///
-/// There is no server-side vault deletion or merge API — vault deletion in
-/// this client isn't implemented at all (VaultRowView.performDelete shows a
-/// "not yet implemented" error) — so an actual server-side merge of two
+/// There is no server-side vault deletion or merge API — vault deletion is
+/// hidden behind `VaultDeletionFeature.isEnabled` (off by default, #984) and
+/// still shows a "not yet implemented" error if it is ever enabled — so an
+/// actual server-side merge of two
 /// vaults' funds/state isn't something this client can do. What's
 /// implementable, and what this provides: hide the duplicate from the main
 /// vault list (it still exists and is still checked-in-able if the user
@@ -50,6 +51,11 @@ struct VaultMergeStore {
         allMerges = allMerges.filter { $0.mergedVaultId != vaultId }
     }
 
+    /// All current merge decisions, for listing merged-away vaults so they can be restored (#999).
+    static func mergedRecords() -> [VaultMergeRecord] {
+        allMerges
+    }
+
     /// Vault IDs currently hidden because they were merged into another vault.
     static func hiddenVaultIds() -> Set<String> {
         Set(allMerges.map(\.mergedVaultId))
@@ -58,5 +64,12 @@ struct VaultMergeStore {
     /// The vault IDs merged into `keeperVaultId`, if any.
     static func mergedVaultIds(keptBy keeperVaultId: String) -> [String] {
         allMerges.filter { $0.keeperVaultId == keeperVaultId }.map(\.mergedVaultId)
+    }
+
+    /// Removes every merge decision (#944: this store is global to the device, not scoped
+    /// per account, so it must be wiped on sign-out/account removal to avoid leaking the
+    /// previous account's merge/hide decisions to the next account).
+    static func clearAll() {
+        UserDefaults.standard.removeObject(forKey: userDefaultsKey)
     }
 }

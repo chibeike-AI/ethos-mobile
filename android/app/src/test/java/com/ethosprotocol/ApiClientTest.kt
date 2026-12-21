@@ -3,9 +3,10 @@ package com.ethosprotocol
 import com.ethosprotocol.api.ApiClient
 import com.ethosprotocol.api.ApiResponseDecompressionMetrics
 import com.ethosprotocol.api.ApiResult
-import com.ethosprotocol.api.HpkpTelemetry
+import com.ethosprotocol.api.CacheEnvelope
 import com.ethosprotocol.api.NetworkMonitor
 import com.ethosprotocol.api.OfflineCache
+import com.ethosprotocol.api.SecurityHeaderTelemetry
 import com.ethosprotocol.api.TokenProvider
 import com.ethosprotocol.models.AuthToken
 import io.ktor.client.engine.mock.MockEngine
@@ -69,6 +70,37 @@ class ApiClientTest {
 
         assertTrue(refreshWasCalled)
         verify { tokenProvider.setSession(AuthToken(token = "new-token", expiresAt = "2026-08-01T00:00:00Z")) }
+    }
+
+    // #925: offlineCache.load() does blocking file I/O + a JSON decode, so it must not run on
+    // whatever dispatcher the caller used to invoke get() (often Dispatchers.Main in
+    // production). There's no dispatcher-injection convention elsewhere in this codebase
+    // (Dispatchers.IO is used directly, e.g. PushTokenRegistrar), so this asserts the
+    // behavioral effect — the read actually happens on a different thread than the one that
+    // called getAppVersion() — rather than injecting a TestDispatcher for IO.
+    @Test
+    fun `offline cache read runs off the calling thread`() = runTest {
+        every { networkMonitor.isConnected } returns false
+        val callingThreadName = Thread.currentThread().name
+        var loadThreadName: String? = null
+        every { offlineCache.load(any()) } answers {
+            loadThreadName = Thread.currentThread().name
+            CacheEnvelope(timestamp = System.currentTimeMillis(), data = "{}")
+        }
+        val engine = MockEngine {
+            respond(content = "{}", status = HttpStatusCode.OK, headers = headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val apiClient = ApiClient(tokenProvider, networkMonitor, offlineCache, "https://test", engine)
+
+        val result = apiClient.getAppVersion()
+
+        assertTrue("expected the cached response to be served", result is ApiResult.Success<*>)
+        assertNotNull("offlineCache.load should have been invoked", loadThreadName)
+        assertNotEquals(
+            "offline cache read ran on the calling thread instead of being dispatched to IO",
+            callingThreadName,
+            loadThreadName
+        )
     }
 
     @Test
@@ -642,61 +674,27 @@ class ApiClientTest {
         assertNotEquals(otherPath, vaultsSignature)
     }
 
-    // #991: HPKP and response decompression metrics must be recorded on the response path.
+    // #983: the response path must run SecurityHeaderValidator, not leave it unused.
     @Test
-    fun `GET response headers increment HpkpTelemetry and ApiResponseDecompressionMetrics`() = runTest {
-        every { tokenProvider.token } returns "good-token"
+    fun `response path validates security headers and records missing ones`() = runTest {
+        SecurityHeaderTelemetry.reset()
+        every { tokenProvider.token } returns null
         every { tokenProvider.isNearExpiry() } returns false
-
-        val pinsBefore = HpkpTelemetry.pinHeadersSeen
-        val reportOnlyBefore = HpkpTelemetry.reportOnlyHeadersSeen
-        val decompressedBefore = ApiResponseDecompressionMetrics.decompressedResponses
 
         val engine = MockEngine {
             respond(
                 content = "[]",
                 status = HttpStatusCode.OK,
-                headers = headersOf(
-                    HttpHeaders.ContentType to listOf("application/json"),
-                    "Public-Key-Pins" to listOf("pin-sha256=\"abc\""),
-                    "Public-Key-Pins-Report-Only" to listOf("pin-sha256=\"def\""),
-                    HttpHeaders.ContentEncoding to listOf("gzip")
-                )
+                headers = headersOf(HttpHeaders.ContentType, "application/json")
             )
         }
         val apiClient = ApiClient(tokenProvider, networkMonitor, offlineCache, "https://test", engine)
 
-        apiClient.listVaults()
+        val result = apiClient.listVaults()
 
-        assertEquals(pinsBefore + 1, HpkpTelemetry.pinHeadersSeen)
-        assertEquals(reportOnlyBefore + 1, HpkpTelemetry.reportOnlyHeadersSeen)
-        assertEquals(decompressedBefore + 1, ApiResponseDecompressionMetrics.decompressedResponses)
-    }
-
-    @Test
-    fun `POST response headers increment HpkpTelemetry and ApiResponseDecompressionMetrics`() = runTest {
-        every { tokenProvider.token } returns "good-token"
-        every { tokenProvider.isNearExpiry() } returns false
-
-        val pinsBefore = HpkpTelemetry.pinHeadersSeen
-        val decompressedBefore = ApiResponseDecompressionMetrics.decompressedResponses
-
-        val engine = MockEngine {
-            respond(
-                content = "",
-                status = HttpStatusCode.OK,
-                headers = headersOf(
-                    "Public-Key-Pins" to listOf("pin-sha256=\"abc\""),
-                    HttpHeaders.ContentEncoding to listOf("br")
-                )
-            )
-        }
-        val apiClient = ApiClient(tokenProvider, networkMonitor, offlineCache, "https://test", engine)
-
-        apiClient.checkIn("vault-1", "idem-1")
-
-        assertEquals(pinsBefore + 1, HpkpTelemetry.pinHeadersSeen)
-        assertEquals(decompressedBefore + 1, ApiResponseDecompressionMetrics.decompressedResponses)
+        assertTrue(result is ApiResult.Success)
+        assertEquals(3L, SecurityHeaderTelemetry.totalInvalid)
+        SecurityHeaderTelemetry.reset()
     }
 
     private fun hmacSha256(key: String, data: String): String {

@@ -52,8 +52,33 @@ struct VaultMergeView: View {
                 } header: {
                     Text("Shared beneficiary")
                 } footer: {
-                    Text("Choose which vault to keep visible. The other stays accessible and can be un-merged later from its detail screen — this doesn't delete or combine any on-chain balance.")
+                    Text("Choose which vault to keep visible. The other is hidden from the vault list and can be restored in Merged Vaults below — this doesn't delete or combine any on-chain balance.")
                         .font(.caption2)
+                }
+            }
+
+            // #999: merged-away vaults are hidden from every list, so this section is the
+            // only place to reverse a wrong merge. "Undo Merge" calls VaultMergeStore.unmerge.
+            let merges = VaultMergeStore.mergedRecords()
+            if !merges.isEmpty {
+                Section {
+                    ForEach(merges, id: \.mergedVaultId) { record in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                CopyableIDView(fullID: record.mergedVaultId, displayLength: 12)
+                                Text("Merged into \(record.keeperVaultId)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Undo Merge") {
+                                undoMerge(record.mergedVaultId)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                } header: {
+                    Text("Merged Vaults")
                 }
             }
         }
@@ -67,5 +92,10 @@ struct VaultMergeView: View {
             VaultMergeStore.merge(vault.id, into: keeperId)
         }
         vaultStore.vaults = vaultStore.vaults // trigger @Published re-evaluation
+    }
+
+    private func undoMerge(_ vaultId: String) {
+        VaultMergeStore.unmerge(vaultId)
+        vaultStore.vaults = vaultStore.vaults // re-render the merged list and vault lists
     }
 }

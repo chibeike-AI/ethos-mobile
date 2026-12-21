@@ -7,9 +7,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ethosprotocol.R
 import com.ethosprotocol.services.BiometricHelper
 
 // MARK: - Deposit Screen
@@ -89,7 +91,7 @@ fun DepositScreenContent(
                 value = amountInput,
                 onValueChange = onAmountChange,
                 label = { Text("Amount (XLM)") },
-                placeholder = { Text("0.0000000") },
+                placeholder = { Text(stringResource(R.string.vault_balance_placeholder)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
@@ -231,7 +233,7 @@ fun WithdrawScreenContent(
                 value = amountInput,
                 onValueChange = onAmountChange,
                 label = { Text("Amount (XLM)") },
-                placeholder = { Text("0.0000000") },
+                placeholder = { Text(stringResource(R.string.vault_balance_placeholder)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
