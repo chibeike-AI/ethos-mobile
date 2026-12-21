@@ -33,7 +33,7 @@ struct VaultDetailView: View {
         List {
             Section("Overview") {
                 LabeledContent("Balance", value: vault.formattedBalance)
-                LabeledContent("Status", value: vault.status.rawValue.capitalized)
+                LabeledContent("Status", value: vaultStatusLabel(vault.status).capitalized)
                 HStack {
                     Text("Beneficiary")
                     Spacer()
@@ -320,5 +320,15 @@ struct VaultDetailView: View {
 
     private func formatDuration(_ seconds: UInt64) -> String {
         DateTimeFormatter.shared.formatDurationInSeconds(seconds)
+    }
+
+    private func vaultStatusLabel(_ status: Vault.VaultStatus) -> String {
+        switch status {
+        case .active:          return "active"
+        case .expired:         return "expired"
+        case .released:        return "released"
+        case .paused:          return "paused"
+        case .unknown(let s):  return s
+        }
     }
 }

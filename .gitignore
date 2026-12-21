@@ -94,6 +94,7 @@ GoogleService-Info.plist
 .env.local
 secrets.properties
 
+
 # ── Node / JS ─────────────────────────────────────────────────────────────────
 node_modules/
 
@@ -102,3 +103,4 @@ node_modules/
 
 # ── Jest / snapshot tests ─────────────────────────────────────────────────────
 *.snap
+
