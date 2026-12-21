@@ -5,6 +5,7 @@ import com.ethosprotocol.api.ApiResult
 import com.ethosprotocol.api.CacheEnvelope
 import com.ethosprotocol.api.NetworkMonitor
 import com.ethosprotocol.api.OfflineCache
+import com.ethosprotocol.api.SecurityHeaderTelemetry
 import com.ethosprotocol.api.TokenProvider
 import com.ethosprotocol.models.AuthToken
 import io.ktor.client.engine.mock.MockEngine
@@ -670,6 +671,29 @@ class ApiClientTest {
             "GET\n/vaults/other\n${sha256Hex("")}"
         )
         assertNotEquals(otherPath, vaultsSignature)
+    }
+
+    // #983: the response path must run SecurityHeaderValidator, not leave it unused.
+    @Test
+    fun `response path validates security headers and records missing ones`() = runTest {
+        SecurityHeaderTelemetry.reset()
+        every { tokenProvider.token } returns null
+        every { tokenProvider.isNearExpiry() } returns false
+
+        val engine = MockEngine {
+            respond(
+                content = "[]",
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "application/json")
+            )
+        }
+        val apiClient = ApiClient(tokenProvider, networkMonitor, offlineCache, "https://test", engine)
+
+        val result = apiClient.listVaults()
+
+        assertTrue(result is ApiResult.Success)
+        assertEquals(3L, SecurityHeaderTelemetry.totalInvalid)
+        SecurityHeaderTelemetry.reset()
     }
 
     private fun hmacSha256(key: String, data: String): String {

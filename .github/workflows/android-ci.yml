@@ -111,6 +111,9 @@ jobs:
       - name: Check com.ethosprotocol imports resolve to declarations
         run: python3 ../.github/scripts/check_kotlin_imports.py
 
+      - name: Check for declared but unreferenced Kotlin classes
+        run: python3 ../.github/scripts/check_unused_kotlin_classes.py
+
       - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
