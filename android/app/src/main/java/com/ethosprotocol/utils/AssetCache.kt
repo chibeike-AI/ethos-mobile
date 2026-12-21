@@ -1,12 +1,8 @@
 package com.ethosprotocol.utils
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import com.ethosprotocol.models.VaultStatus
 
 /**
@@ -17,7 +13,6 @@ import com.ethosprotocol.models.VaultStatus
 object AssetCache {
 
     private val statusColorCache = mutableMapOf<VaultStatus, Color>()
-    private val statusIconCache = mutableMapOf<String, ImageVector>()
 
     @Composable
     fun getStatusColor(status: VaultStatus): Color {
@@ -31,11 +26,7 @@ object AssetCache {
         }
     }
 
-    fun getWarningIcon(): ImageVector = Icons.Default.Warning
-    fun getOfflineIcon(): ImageVector = Icons.Default.WifiOff
-
     fun clearCache() {
         statusColorCache.clear()
-        statusIconCache.clear()
     }
 }

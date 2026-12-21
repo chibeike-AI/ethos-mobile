@@ -111,6 +111,28 @@ final class VaultMergeStoreTests: XCTestCase {
         VaultMergeStore.unmerge("v-dup")
         XCTAssertTrue(VaultMergeStore.hiddenVaultIds().isEmpty)
     }
+
+    // MARK: - Undo restores the vault to the main list (#999)
+
+    @MainActor
+    func test_unmerge_restoresVaultToFilteredAndSortedVaults() {
+        let store = VaultStore()
+        let now = Date()
+        store.vaults = [
+            Vault(id: "v-dup", owner: "owner-1", beneficiary: "alice", balance: 0,
+                  checkInInterval: 86400, lastCheckIn: now, ttlRemaining: nil,
+                  status: .active, assetCode: "XLM", assetIssuer: nil, version: 0),
+            Vault(id: "v-keep", owner: "owner-2", beneficiary: "alice", balance: 0,
+                  checkInInterval: 86400, lastCheckIn: now, ttlRemaining: nil,
+                  status: .active, assetCode: "XLM", assetIssuer: nil, version: 0),
+        ]
+
+        VaultMergeStore.merge("v-dup", into: "v-keep")
+        XCTAssertEqual(store.filteredAndSortedVaults.map(\.id), ["v-keep"])
+
+        VaultMergeStore.unmerge("v-dup")
+        XCTAssertEqual(Set(store.filteredAndSortedVaults.map(\.id)), ["v-dup", "v-keep"])
+    }
 }
 
 // #822: VaultDuplicateDetector must group vaults by shared beneficiary.

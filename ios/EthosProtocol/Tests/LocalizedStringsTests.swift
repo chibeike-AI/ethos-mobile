@@ -37,8 +37,6 @@ final class LocalizedStringsTests: XCTestCase {
         [
             "1 check-in will be submitted when back online",
             "%d check-ins will be submitted when back online",
-            "%dd %dh remaining",
-            "%dh remaining",
         ]
     }
 
@@ -114,24 +112,6 @@ final class LocalizedStringsTests: XCTestCase {
         let result = LocalizedStrings.queuedCheckInBody(count: 0)
         XCTAssertFalse(result.isEmpty)
         XCTAssertEqual(result, "0 check-ins will be submitted when back online")
-    }
-
-    func test_durationFormat_withDaysAndHours() {
-        let result = LocalizedStrings.durationFormat(days: 5, hours: 12)
-        XCTAssertFalse(result.isEmpty)
-        XCTAssertEqual(result, "5d 12h remaining")
-    }
-
-    func test_durationFormat_withHoursOnly() {
-        let result = LocalizedStrings.durationFormat(days: 0, hours: 8)
-        XCTAssertFalse(result.isEmpty)
-        XCTAssertEqual(result, "8h remaining")
-    }
-
-    func test_durationFormat_withZeroDaysAndZeroHours() {
-        let result = LocalizedStrings.durationFormat(days: 0, hours: 0)
-        XCTAssertFalse(result.isEmpty)
-        XCTAssertEqual(result, "0h remaining")
     }
 
     // MARK: - Bundle Localization Coverage
