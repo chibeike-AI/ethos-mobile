@@ -37,6 +37,7 @@ import com.ethosprotocol.services.VaultDeepLink
 import com.ethosprotocol.services.VaultDeepLinkParser
 import com.ethosprotocol.ui.screens.AuthScreen
 import com.ethosprotocol.ui.screens.BeneficiaryAcceptanceScreen
+import com.ethosprotocol.ui.screens.DebugInfoScreen
 import com.ethosprotocol.ui.screens.DepositScreen
 import com.ethosprotocol.ui.screens.NotificationDebugScreen
 import com.ethosprotocol.ui.screens.NotificationPreferencesScreen
@@ -302,6 +303,9 @@ private fun AppNavigation(
             if (BuildConfig.DEBUG) {
                 composable("debug/notifications") {
                     NotificationDebugScreen(onBack = { navController.popBackStack() })
+                }
+                composable("debug/info") {
+                    DebugInfoScreen(onDismiss = { navController.popBackStack() })
                 }
             }
             // #966: Notification preferences route — reachable from the Settings icon on the
