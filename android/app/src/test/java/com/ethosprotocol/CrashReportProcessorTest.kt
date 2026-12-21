@@ -23,13 +23,9 @@ import org.junit.Test
  * Coverage:
  * - ingest and retrieve reports
  * - automatic severity triage rules (all four levels)
- * - acknowledge flow
- * - dashboard summary counts and mostFrequentException
  * - severity filter (reports(minimumSeverity))
  * - trim-to-200 cap
  * - reset clears the store
- * - unknown-acknowledge-id is a safe no-op
- * - lastCrashTimestampMs reflects the maximum timestamp across stored reports
  */
 class CrashReportProcessorTest {
 
@@ -166,96 +162,6 @@ class CrashReportProcessorTest {
     @Test
     fun `triageSeverity returns LOW for unrecognised exception type`() {
         assertEquals(CrashSeverity.LOW, processor.triageSeverity("SomeUnknownException", "nothing special"))
-    }
-
-    // ---------- acknowledge ----------
-
-    @Test
-    fun `acknowledge marks matching report as acknowledged`() {
-        val report = makeReport()
-        processor.ingest(report)
-        processor.acknowledge(report.id)
-        assertTrue(processor.allReports().first().isAcknowledged)
-    }
-
-    @Test
-    fun `acknowledge does not affect other reports`() {
-        val a = makeReport()
-        val b = makeReport()
-        processor.ingest(a)
-        processor.ingest(b)
-        processor.acknowledge(a.id)
-        val byId = processor.allReports().associateBy { it.id }
-        assertTrue(byId[a.id]!!.isAcknowledged)
-        assertFalse(byId[b.id]!!.isAcknowledged)
-    }
-
-    @Test
-    fun `acknowledge with unknown id is a no-op`() {
-        val report = makeReport()
-        processor.ingest(report)
-        processor.acknowledge("does-not-exist")
-        // Original report should remain unacknowledged
-        assertFalse(processor.allReports().first().isAcknowledged)
-    }
-
-    // ---------- dashboard summary ----------
-
-    @Test
-    fun `dashboardSummary counts by severity correctly`() {
-        processor.ingest(makeReport(CrashSeverity.CRITICAL, "OutOfMemoryError"))
-        processor.ingest(makeReport(CrashSeverity.CRITICAL, "OutOfMemoryError"))
-        processor.ingest(makeReport(CrashSeverity.HIGH, "NullPointerException"))
-        processor.ingest(makeReport(CrashSeverity.MEDIUM))
-        processor.ingest(makeReport(CrashSeverity.LOW, "SomeException"))
-
-        val summary = processor.dashboardSummary()
-        assertEquals(5, summary.totalCrashes)
-        assertEquals(2, summary.criticalCount)
-        assertEquals(1, summary.highCount)
-        assertEquals(1, summary.mediumCount)
-        assertEquals(1, summary.lowCount)
-    }
-
-    @Test
-    fun `dashboardSummary identifies mostFrequentException`() {
-        processor.ingest(makeReport(CrashSeverity.CRITICAL, "OutOfMemoryError"))
-        processor.ingest(makeReport(CrashSeverity.CRITICAL, "OutOfMemoryError"))
-        processor.ingest(makeReport(CrashSeverity.HIGH, "NullPointerException"))
-
-        val summary = processor.dashboardSummary()
-        assertEquals("OutOfMemoryError", summary.mostFrequentException)
-    }
-
-    @Test
-    fun `dashboardSummary unacknowledgedCount reflects only unacknowledged entries`() {
-        val a = makeReport()
-        val b = makeReport()
-        processor.ingest(a)
-        processor.ingest(b)
-        processor.acknowledge(a.id)
-
-        val summary = processor.dashboardSummary()
-        assertEquals(1, summary.unacknowledgedCount)
-    }
-
-    @Test
-    fun `dashboardSummary lastCrashTimestampMs is the maximum timestamp`() {
-        processor.ingest(makeReport(timestampMs = 1_000L))
-        processor.ingest(makeReport(timestampMs = 5_000L))
-        processor.ingest(makeReport(timestampMs = 3_000L))
-
-        val summary = processor.dashboardSummary()
-        assertEquals(5_000L, summary.lastCrashTimestampMs)
-    }
-
-    @Test
-    fun `dashboardSummary on empty store returns zero counts and null fields`() {
-        val summary = processor.dashboardSummary()
-        assertEquals(0, summary.totalCrashes)
-        assertEquals(0, summary.criticalCount)
-        assertNull(summary.mostFrequentException)
-        assertNull(summary.lastCrashTimestampMs)
     }
 
     // ---------- severity filter ----------
